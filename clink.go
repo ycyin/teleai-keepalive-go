@@ -310,7 +310,13 @@ type clinkChannel struct {
 	lastRecv   atomic.Int64
 	connAt     atomic.Int64 // 开始建立连接的时刻（用于检测连接超时）
 	downAt     atomic.Int64 // 最近一次断开/失败的时刻
+	readyAt    atomic.Int64 // 最近一次 READY 的时刻（用于识别刚就绪就断开）
 	closeCode  int
+
+	// 服务端通过 SET_ACK(3) 下发 ack_window，客户端每收到 window 条消息回一次 ACK(2)。
+	// 与官方客户端一致；DISPLAY 通道不按窗口 ACK 会被服务端判定为消费停滞。
+	ackWindow    uint32
+	msgsUntilAck int
 
 	closing  atomic.Bool
 	done     chan struct{}
@@ -318,6 +324,7 @@ type clinkChannel struct {
 
 	onReady     func(*clinkChannel)
 	onMessage   func(*clinkChannel, uint16, []byte)
+	onText      func(*clinkChannel, string)
 	onClose     func(*clinkChannel, int)
 	onAuthFail  func(*clinkChannel, uint32)
 	onHeartbeat func(*clinkChannel)
@@ -352,7 +359,11 @@ func (c *clinkChannel) connect() {
 		if op == 0x1 {
 			// CLINK 二进制流里偶尔会夹带文本通知（例如通道空闲回收提示），
 			// 不能交给二进制状态机解析，否则会错位。
-			c.logf("服务端文本：%s", truncate(string(data), 160))
+			text := truncate(string(data), 160)
+			c.logf("服务端文本：%s", text)
+			if c.onText != nil {
+				c.onText(c, text)
+			}
 			return
 		}
 		c.feed(data)
@@ -484,6 +495,7 @@ func (c *clinkChannel) step(chunk []byte) {
 		c.ready.Store(true)
 		now := time.Now().UnixNano()
 		c.lastRecv.Store(now)
+		c.readyAt.Store(now)
 		c.logf("READY (auth ok), heartbeat %dms", c.heartMs.Milliseconds())
 		c.startHeartbeat()
 		if c.onReady != nil {
@@ -523,8 +535,13 @@ func (c *clinkChannel) handle(typ uint16, data []byte) {
 		if len(data) >= 12 {
 			_ = c.sendRaw(msgFrame(3, data[:12]))
 		}
-	case 3: // SET_ACK → ACK_SYNC
-		if len(data) >= 4 {
+	case 3: // SET_ACK → ACK_SYNC，并记录服务端下发的确认窗口
+		if gen, window, ok := setAckFields(data); ok {
+			c.ackWindow = window
+			c.msgsUntilAck = int(window)
+			c.logf("SET_ACK generation=%d window=%d", gen, window)
+			_ = c.sendRaw(msgFrame(1, u32le(gen)))
+		} else if len(data) >= 4 {
 			_ = c.sendRaw(msgFrame(1, data[:4]))
 		}
 	case 9: // HEARTBEAT_RES
@@ -545,6 +562,29 @@ func (c *clinkChannel) handle(typ uint16, data []byte) {
 		if c.onMessage != nil {
 			c.onMessage(c, typ, data)
 		}
+	}
+	c.tickAck()
+}
+
+// setAckFields 解析 SET_ACK(3) 载荷：generation u32 + window u32。
+// 老服务端可能只给 generation，此时返回 ok=false 由调用方兜底。
+func setAckFields(data []byte) (generation, window uint32, ok bool) {
+	if len(data) < 8 {
+		return 0, 0, false
+	}
+	return binary.LittleEndian.Uint32(data[0:4]), binary.LittleEndian.Uint32(data[4:8]), true
+}
+
+// tickAck 按官方客户端逻辑统计消息：每收到 ack_window 条回一次 ACK(2)。
+// DISPLAY 通道的显示线程依赖这个窗口确认，长时间不回会被服务端回收成 zombie。
+func (c *clinkChannel) tickAck() {
+	if c.ackWindow == 0 {
+		return
+	}
+	c.msgsUntilAck--
+	if c.msgsUntilAck <= 0 {
+		c.msgsUntilAck = int(c.ackWindow)
+		_ = c.sendRaw(msgFrame(2, nil))
 	}
 }
 
@@ -737,11 +777,31 @@ func parseU64(s string) (uint64, error) {
 	return v, nil
 }
 
+// displayInitPayload 组装 DISPLAY_INIT(101) 载荷，必须与官方客户端一致：
+//
+//	u8  pixmap_cache_id            = 1
+//	u64 pixmap_cache_size          = 10485760
+//	u8  glz_dictionary_id          = 0
+//	u32 glz_dictionary_window_size = 0
+//
+// 旧实现按 4 个 u32 拼成 16 字节，服务端会把 cache_size 解析成 0，
+// 显示线程运行几分钟后就会退化成 zombie。
 func displayInitPayload() []byte {
-	b := make([]byte, 16)
-	binary.LittleEndian.PutUint32(b[0:4], 1)
-	binary.LittleEndian.PutUint32(b[4:8], 0)
-	binary.LittleEndian.PutUint32(b[8:12], 10485760)
-	binary.LittleEndian.PutUint32(b[12:16], 0)
+	b := make([]byte, 14)
+	b[0] = 1
+	binary.LittleEndian.PutUint64(b[1:9], 10485760)
+	b[9] = 0
+	binary.LittleEndian.PutUint32(b[10:14], 0)
 	return b
+}
+
+// displaySettingPayload 组装 DISPLAY_SETTING(108) 载荷，与官方 Web 客户端默认值一致：
+//
+//	display_mode   = 2 (ADAPTION)
+//	image_fps      = 12
+//	image_type     = 4 (BIT_32)
+//	stream_fps     = 24
+//	stream_quality = 3 (BEST)
+func displaySettingPayload() []byte {
+	return []byte{2, 12, 4, 24, 3}
 }

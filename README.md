@@ -101,7 +101,7 @@ git checkout go
    - `MAIN`：READY 后发 `LOGIN_INFO(112)`，5 秒心跳；
    - `MAIN_INIT(103)` 拿到 `session_id` 后开 `DISPLAY`/`INPUTS`（否则 auth code 8）；
    - `INPUTS`：READY 后每 `keepalive_move_sec` 秒发 4 条鼠标位置/相对移动（约 1 秒内完成）；
-   - 服务端 `PING(4)` 回 `PONG(3)`，`SET_ACK(3)` 回 `ACK_SYNC(1)`。
+   - 服务端 `PING(4)` 回 `PONG(3)`，`SET_ACK(3)` 回 `ACK_SYNC(1)` 并按窗口回 `ACK(2)`。
 
 这是目前能做到的最强保活形态：服务端看到的是一个持续在线的桌面客户端 + 真实输入，
 而不是单纯轮询状态。日志里出现 `READY (auth ok)`、`MAIN_INIT`、`INPUTS 就绪` 即表示会话已建立。
@@ -114,6 +114,7 @@ git checkout go
 |---|---|---|
 | MAIN 已 READY，但 25 秒内没有 `MAIN_INIT(103)` | 会话在半连接状态卡住 | 丢弃本次会话，重新 `instance/connect` 换新 token 后重建 |
 | DISPLAY / INPUTS 断开 | 服务端会周期性回收空闲辅助通道 | 3 秒后单独重连，不影响 MAIN 与其他通道 |
+| DISPLAY 重连后立刻收到 `light thread is : zombie` 或刚 READY 即断开 | 同一条 MAIN 会话的显示线程已死，单独重连无效 | 连续 2 次仍失败则重建整条会话，避免每 3 秒无休止重连 |
 | DISPLAY / INPUTS 断开后 90 秒仍未就绪 | 重连反复失败 | 重建整条会话（重新取连接信息） |
 | 辅助通道认证被拒 `code=8 (BAD_CONNECTION_ID)` | MAIN_INIT 的 session_id 已失效 | 立即重建会话 |
 | 辅助通道其他认证错误连续超过 3 次 | 无法自行恢复 | 重建会话 |
@@ -125,6 +126,7 @@ git checkout go
 
 其他细节：
 
+- DISPLAY 通道按官方客户端协议组装：`DISPLAY_SETTING(108)` + 14 字节 `DISPLAY_INIT(101)`（pixmap cache 10MB，旧实现误把 cache size 写成 0，约 5 分钟后显示线程会变 zombie），并按 `SET_ACK` 窗口回 `ACK(2)`；
 - 假鼠标通道 READY 后**立即发送首批**输入，之后每隔 `keepalive_move_sec` 秒在 `(keepalive_mouse_x, keepalive_mouse_y)` 附近画 20px 小方框（4 条、间隔 250ms、带 ±1px 抖动），不点击；
 - 配置热同步：程序运行中改 `config.json`，启用/停用账号、换 token、调鼠标间隔与坐标会在 `keepalive_sync_sec` 内生效；
 - 配置文件兼容 UTF-8 BOM（记事本另存为不会导致解析失败）；

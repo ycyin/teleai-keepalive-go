@@ -5,6 +5,8 @@
 // 自愈逻辑（参考 taol154/teleai-keepalive 的 clink-worker.mjs，并补强其薄弱点）：
 //   - MAIN 就绪后 25 秒内收不到 MAIN_INIT → 丢弃会话、重新申请连接信息；
 //   - DISPLAY / INPUTS 断开 3 秒后单独重连，停滞超过 90 秒则重建整条会话；
+//   - DISPLAY 按官方协议发送设置/初始化并回 ACK；显示线程若已 zombie 或刚就绪即断开，
+//     立即重建整条会话，避免每 3 秒无休止重连；
 //   - 辅助通道认证被拒（尤其 code=8 BAD_CONNECTION_ID）→ 会话已失效，立即重建；
 //   - 服务端 NOTIFY 提示回收/关机时主动重取实例状态（status=3 自动开机）；
 //   - 假鼠标坐标可配置、带轻微抖动，通道就绪立即发首批；
@@ -78,6 +80,7 @@ type kaSession struct {
 	auxMu       sync.Mutex
 	auxPending  map[string]bool
 	auxRestarts map[string]int
+	auxRapid    map[string]int
 
 	initOK      atomic.Bool
 	initAt      atomic.Int64
@@ -253,6 +256,7 @@ func (w *kaWorker) runSession(info *connInfo) kaResult {
 		startedAt:   time.Now(),
 		auxPending:  map[string]bool{},
 		auxRestarts: map[string]int{},
+		auxRapid:    map[string]int{},
 		done:        make(chan struct{}),
 		mouseStop:   make(chan struct{}),
 	}
@@ -501,11 +505,27 @@ func (s *kaSession) startDisplay() {
 	}
 	ch.onReady = func(c *clinkChannel) {
 		s.resetAuxRestart("DISPLAY")
+		// 先发显示参数，再初始化 pixmap 缓存；顺序与官方客户端一致。
+		c.send(108, displaySettingPayload())
 		c.send(101, displayInitPayload())
+	}
+	ch.onText = func(c *clinkChannel, msg string) {
+		if !displayThreadDead(msg) {
+			return
+		}
+		s.w.logf("DISPLAY 显示线程已被服务端回收（%s），重建整条会话", truncate(msg, 80))
+		s.stale.Store(true)
+		s.finish()
 	}
 	ch.onAuthFail = func(c *clinkChannel, code uint32) { s.auxAuthFail("DISPLAY", c, code) }
 	ch.onClose = func(c *clinkChannel, code int) {
 		if !s.live() {
+			return
+		}
+		if n := s.noteRapidClose("DISPLAY", c); n >= 2 {
+			s.w.logf("DISPLAY 连续 %d 次刚就绪即断开（code=%d），显示线程已失效，重建整条会话", n, code)
+			s.stale.Store(true)
+			s.finish()
 			return
 		}
 		s.scheduleRestart("DISPLAY")
@@ -647,6 +667,31 @@ func (s *kaSession) scheduleRestart(name string) {
 			s.startInputs()
 		}
 	}()
+}
+
+// displayThreadDead 判断服务端文本是否表示显示线程已失效。
+// 典型文本：": light thread is : zombie"。此时同一条 MAIN 会话下的
+// DISPLAY 无法再恢复（重连仍会立刻收到同一提示），只能重建整条会话。
+func displayThreadDead(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "zombie")
+}
+
+// noteRapidClose 记录“刚 READY 就断开”的连续次数。
+// 稳定运行超过 10 秒后才断开则清零，避免把正常空闲回收算成故障。
+func (s *kaSession) noteRapidClose(name string, ch *clinkChannel) int {
+	s.auxMu.Lock()
+	defer s.auxMu.Unlock()
+	if s.auxRapid == nil {
+		s.auxRapid = map[string]int{}
+	}
+	at := ch.readyAt.Load()
+	if at == 0 || time.Since(time.Unix(0, at)) >= 10*time.Second {
+		s.auxRapid[name] = 0
+		return 0
+	}
+	s.auxRapid[name]++
+	return s.auxRapid[name]
 }
 
 // startSupervise 周期检查会话完整性：MAIN_INIT 超时或辅助通道长时间未就绪时重建会话。

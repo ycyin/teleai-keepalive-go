@@ -247,6 +247,76 @@ func TestChannelStuck(t *testing.T) {
 	}
 }
 
+func TestDisplayInitPayload(t *testing.T) {
+	b := displayInitPayload()
+	if len(b) != 14 {
+		t.Fatalf("DISPLAY_INIT 应为 14 字节，实际 %d", len(b))
+	}
+	if b[0] != 1 {
+		t.Fatalf("pixmap_cache_id 应为 1，实际 %d", b[0])
+	}
+	if n := binary.LittleEndian.Uint64(b[1:9]); n != 10485760 {
+		t.Fatalf("pixmap_cache_size 应为 10485760，实际 %d", n)
+	}
+	if b[9] != 0 {
+		t.Fatalf("glz_dictionary_id 应为 0，实际 %d", b[9])
+	}
+	if n := binary.LittleEndian.Uint32(b[10:14]); n != 0 {
+		t.Fatalf("glz_dictionary_window_size 应为 0，实际 %d", n)
+	}
+}
+
+func TestDisplaySettingPayload(t *testing.T) {
+	want := []byte{2, 12, 4, 24, 3}
+	got := displaySettingPayload()
+	if !bytes.Equal(got, want) {
+		t.Fatalf("DISPLAY_SETTING 载荷不符: %v, want %v", got, want)
+	}
+}
+
+func TestSetAckFields(t *testing.T) {
+	b := make([]byte, 8)
+	binary.LittleEndian.PutUint32(b[0:4], 123)
+	binary.LittleEndian.PutUint32(b[4:8], 32)
+	gen, window, ok := setAckFields(b)
+	if !ok || gen != 123 || window != 32 {
+		t.Fatalf("SET_ACK 解析错误: ok=%v gen=%d window=%d", ok, gen, window)
+	}
+	if _, _, ok := setAckFields(b[:4]); ok {
+		t.Fatal("4 字节旧格式不应返回 ok")
+	}
+}
+
+func TestDisplayThreadDead(t *testing.T) {
+	dead := []string{": light thread is : zombie", "LIGHT THREAD IS : ZOMBIE"}
+	for _, msg := range dead {
+		if !displayThreadDead(msg) {
+			t.Errorf("displayThreadDead(%q) 应为 true", msg)
+		}
+	}
+	for _, msg := range []string{"", "AGENT_CONNECTED", "display resize"} {
+		if displayThreadDead(msg) {
+			t.Errorf("displayThreadDead(%q) 应为 false", msg)
+		}
+	}
+}
+
+func TestNoteRapidClose(t *testing.T) {
+	s := &kaSession{}
+	ch := &clinkChannel{}
+	ch.readyAt.Store(time.Now().UnixNano())
+	if n := s.noteRapidClose("DISPLAY", ch); n != 1 {
+		t.Fatalf("首次快速断开计数应为 1，实际 %d", n)
+	}
+	if n := s.noteRapidClose("DISPLAY", ch); n != 2 {
+		t.Fatalf("第二次快速断开计数应为 2，实际 %d", n)
+	}
+	ch.readyAt.Store(time.Now().Add(-time.Minute).UnixNano())
+	if n := s.noteRapidClose("DISPLAY", ch); n != 0 {
+		t.Fatalf("稳定运行后断开应清零，实际 %d", n)
+	}
+}
+
 func TestKeepaliveParamsDefaults(t *testing.T) {
 	cfg := &Config{}
 	move, x, y, kick := keepaliveParams(cfg)
