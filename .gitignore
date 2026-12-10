@@ -1,32 +1,22 @@
-# ---------- 依赖 ----------
-node_modules/
+# 本地配置：包含登录令牌，绝不要提交
+config.json
+config.*.json
+!config.example.json
 
-# ---------- 账号 / 凭据（绝不可入库）----------
-keepalive/web/data/
-**/accounts.json
-**/auth.json
-*.cookie
-.cookie
+# 构建产物
+*.exe
+*.exe.*
+*.test
 
-# ---------- 抓包日志 / 测试数据 / 逆向素材 ----------
-星晨智能体-*.json
+# 日志与临时文件
 *.log
-_re/
-%SystemDrive%/
-*.wasm
-*.har
+*.tmp
+*.pid
 
-# ---------- 截图 ----------
-*.png
-*.jpg
-*.jpeg
+# 本地工具链
+/go-env/
+/git-env/
 
-# ---------- 早期实验脚本（保活主体不依赖）----------
-keepalive/probe-protocol.mjs
-keepalive/state-heartbeat.mjs
-keepalive/desktop-keepalive.mjs
-keepalive/watchdog.console.js
-
-# ---------- 系统垃圾 ----------
-.DS_Store
-Thumbs.db
+# 编辑器
+.vscode/
+.idea/

@@ -1,158 +1,228 @@
-# TeleAgent 云电脑保活（teleai-keepalive）
+# 天翼云电脑 自动签到 + 保活（Go 版）
 
-复刻天翼云电脑 Web 客户端的 **CLINK 协议**，为 TeleAgent（星辰超级智能体）云电脑提供协议级保活，并附带一个多账号 Web 控制台——能看状态、能开桌面、能远程操作。
+无任何授权/卡密校验，纯 Go 标准库，无第三方依赖。接口依据对 TeleAgent 客户端的静态分析实现；CLINK 协议逻辑参考 [taol154/teleai-keepalive](https://github.com/taol154/teleai-keepalive)（Node.js 版），并做了 Go 重写与增强。
 
-> 仅用于**你自己账号下**的云电脑。所有凭据只存在本机，默认只监听 `127.0.0.1`。
+## 仓库与上游同步
 
----
-
-## 它到底做了什么
-
-普通"keep-alive"脚本只能定时打个 HTTP，但云电脑的空闲判定看的是**桌面会话本身**。这个项目直接复刻了官方客户端的连接链路：
-
-```
-TeleAgent(operationToken) → instance/connect → ctyun 连接信息（含 mTLS 证书）
-     → CLINK 三通道（MAIN / DISPLAY / INPUTS）
-     → 每 5s / 30s 心跳 + PING→PONG + 定期鼠标输入 → 服务端视角就是"有人在用"
-```
-
-配套能力：
-
-| 能力 | 说明 |
-|---|---|
-| 多账号并行 | 每账号一个独立 worker，独立会话、独立心跳与输入 |
-| 自动拉起 | 实例被回收（status=3）自动 `start`，就绪后重连 |
-| 被踢保护 | 你手动打开桌面时，保活**主动等 30 分钟**再回来，避免把你顶下线 |
-| 断线自愈 | MAIN 断 → 整体重建；DISPLAY/INPUTS 断 → 3s 单通道重连；网络抖动指数退避 |
-| 应用内桌面 | 内嵌官方 Web 客户端，可显示可操作；打开时自动让出会话，关闭 4s 后恢复保活 |
-| 管理员鉴权 | scrypt 口令 + 签名会话 Cookie + 登录限流 + CSRF 来源校验 |
-
----
-
-## 快速开始
-
-要求：**Node.js ≥ 20**（用到全局 fetch、`node:crypto` 的 scrypt）。
+- `main`：与上游 [taol154/teleai-keepalive](https://github.com/taol154/teleai-keepalive) 保持一致，仅用于跟进上游；GitHub 上可直接点 **Sync fork**。
+- `go`：Go 重写版（当前代码，仓库默认分支）。
+- 远端约定：`origin` = 本仓库，`upstream` = 上游原仓库。
 
 ```bash
-npm install          # 只有一个依赖：ws
+git clone https://github.com/ycyin/teleai-keepalive-go.git
+cd teleai-keepalive-go
 
-# 首次启动：设置管理员口令（写入 web/data/auth.json）
-npm start -- --password '你的口令'
-# 之后直接
-npm start            # http://127.0.0.1:8787
+# 1. 同步上游（只更新 main）
+git fetch upstream
+git checkout main
+git merge --ff-only upstream/main
+
+# 2. 查看上游新改动，按需移植到 go 分支
+git log --oneline go..upstream/main
+git diff go..upstream/main --stat
+git checkout go
 ```
 
-首次没有口令时也可以启动，打开 `http://127.0.0.1:8787/login` 在页面上设置——**只允许服务器本机**完成初始化，远程访问会被拒。
+> Go 版是对上游协议的独立实现，不能机械合并；建议阅读上游提交后手动移植对应逻辑。
+> 本机若 GitHub 直连不稳定，可临时用镜像只读克隆：`git clone https://ghproxy.net/https://github.com/ycyin/teleai-keepalive-go.git`；推送仍需能正常访问 GitHub（HTTPS 或 SSH-over-443）。
 
-> `npm start` 等价于 `node keepalive/web/server.mjs --port 8787`。
+## 功能
 
----
+| 功能 | 说明 |
+|---|---|
+| 每日签到 | 每天 `claim_time`（默认 08:05）领福利社每日积分；启动补跑一次；平台侧幂等，已领过自动跳过；失败 10 分钟重试，最多 5 次；多账号按 `stagger_sec` 错开 |
+| 协议级保活 | 每个账号维持一条真实 CLINK 桌面会话（MAIN/DISPLAY/INPUTS 三通道）：MAIN 每 5 秒、其余每 30 秒心跳，并每 `keepalive_move_sec` 秒注入一次假鼠标输入（服务端会回 ACK，等价真实使用） |
+| 会话自愈 | MAIN_INIT 超时、辅助通道停滞、认证被拒（含 BAD_CONNECTION_ID）时自动重建会话；单通道断开 3 秒后单独重连；服务端 NOTIFY 提示回收时主动刷新实例状态 |
+| 自动恢复 | 实例被回收（status=3 或未收录状态）时自动开机并等待就绪（最长 15 分钟，5 分钟后重发开机）；被其他客户端接管时退避 `kick_wait_min` 分钟再重连，避免互踢；网络异常按 15s→5min 指数退避（带 ±10% 抖动） |
+| 状态巡检 | 每 `keepalive_interval_min`（默认 15）分钟查一次实例列表，日志输出各实例状态 |
+| 配置热同步 | 每 `keepalive_sync_sec`（默认 60）秒重读配置：新启用/补令牌的账号自动启动，停用账号自动停止，鼠标间隔与坐标改动即时生效，无需重启 |
+
+## 登录获取令牌（重点）
+
+签到/保活接口 `/superCowork/sapi` 与实例管理接口 `/teleagent-manager` 用的是**超级协作令牌**：
+统一认证登录后由独立 OAuth 客户端（`client_id=Z2ve...`）签发的 `operationToken`，有效期约 **30 天**，
+请求时放在 **`x-token` 请求头**里。它和 `-login browser` 拿到的控制台令牌（Console API Passport，6 小时）
+不是同一套，控制台令牌不能用于签到/保活。
+
+### 方式一：`-login cowork`（推荐，全自动）
+
+```powershell
+.\TeleAgentGo.exe -login cowork -alias 我的云电脑
+```
+
+程序会自动打开一个**专用登录窗口**（Chrome/Edge），你只需在里面用天翼账号**扫码或一键登录**。
+登录完成后程序会自己读取 `operationToken`、验证签到接口并写入 `config.json` —— **不需要按 F12，也不需要复制粘贴**。
+
+- 该窗口使用独立临时配置，登录完成会自动关闭；
+- 手动点击窗口右上角关闭也没关系，程序会继续等待，重新运行即可。
+
+### 方式二：账号密码直登
+
+```powershell
+.\TeleAgentGo.exe -login cowork -alias 我的云电脑 -user 手机号 -pass 密码
+```
+
+走统一认证密码登录协议，直接在程序内换令牌，无需浏览器。
+注意：密码错误 3 次会触发账号锁定（平台策略）；若平台要求滑块验证，请改用方式一。
+
+### 方式三：手动粘贴（最后的备用方案）
+
+仅当本机没有 Chrome/Edge、或自动读取失败时才会用到。程序会打开普通浏览器，登录后：
+
+1. 按 `F12` 打开开发者工具 → **Console（控制台）**；
+2. 输入 `document.cookie` 回车；
+3. 把整段输出（或其中 `operationToken=...` 一段）粘贴回程序回车。
+
+### 方式四：手动导入
+
+```powershell
+.\TeleAgentGo.exe -import-token "访问令牌" -import-refresh "刷新令牌" -alias 我的云电脑
+```
+
+或直接编辑 `config.json`，把令牌填进对应账号的 `sso_token` 字段。
+
+> `-login browser` 仍保留，用于获取星辰平台控制台令牌（`token` 字段），但它不用于签到/保活。
+
+## 令牌有效期
+
+- 超级协作令牌（`sso_token`）有效期约 **30 天**，常驻运行时每 6 小时检查一次，到期不足 3 天会在日志提示重新 `-login cowork`。
+- 控制台令牌（`token`，可选）有效期约 6 小时；仅在未配置 `sso_token` 时作为兜底使用。
+
+## 保活实现（协议级 CLINK）
+
+参考 `taol154/teleai-keepalive` 的 `ctyun-api.mjs` / `clink-core.mjs` / `clink-worker.mjs` 移植为纯 Go：
+
+1. `operationToken` → `GET /teleagent-manager/v1/instance/list`；
+2. 实例被回收（status=3）则 `POST instance/start` 并轮询到 status=100；
+3. `POST instance/connect` 取 `connectURL` 里的一次性 token；
+4. `desk.ctyun.cn` 密钥协商（RSA-2048 PKCS#1 v1.5 + AES-256-CBC），
+   调 `getConnectDataByToken` 换 `desktopId / 内网地址 / 证书 / CLINK 网关`；
+5. 连接 `wss://<clinkLvsOutHost>/clinkProxy/<desktopId>/<通道>`：
+   - `MAIN`：READY 后发 `LOGIN_INFO(112)`，5 秒心跳；
+   - `MAIN_INIT(103)` 拿到 `session_id` 后开 `DISPLAY`/`INPUTS`（否则 auth code 8）；
+   - `INPUTS`：READY 后每 `keepalive_move_sec` 秒发 4 条鼠标位置/相对移动（约 1 秒内完成）；
+   - 服务端 `PING(4)` 回 `PONG(3)`，`SET_ACK(3)` 回 `ACK_SYNC(1)`。
+
+这是目前能做到的最强保活形态：服务端看到的是一个持续在线的桌面客户端 + 真实输入，
+而不是单纯轮询状态。日志里出现 `READY (auth ok)`、`MAIN_INIT`、`INPUTS 就绪` 即表示会话已建立。
+
+## 保活自愈逻辑（2026-12-10 增强）
+
+在参考实现的基础上补齐了长时间运行最容易出问题的几处：
+
+| 场景 | 判定 | 处理 |
+|---|---|---|
+| MAIN 已 READY，但 25 秒内没有 `MAIN_INIT(103)` | 会话在半连接状态卡住 | 丢弃本次会话，重新 `instance/connect` 换新 token 后重建 |
+| DISPLAY / INPUTS 断开 | 服务端会周期性回收空闲辅助通道 | 3 秒后单独重连，不影响 MAIN 与其他通道 |
+| DISPLAY / INPUTS 断开后 90 秒仍未就绪 | 重连反复失败 | 重建整条会话（重新取连接信息） |
+| 辅助通道认证被拒 `code=8 (BAD_CONNECTION_ID)` | MAIN_INIT 的 session_id 已失效 | 立即重建会话 |
+| 辅助通道其他认证错误连续超过 3 次 | 无法自行恢复 | 重建会话 |
+| 收到 `NOTIFY(7)` 且文本包含回收/关机/过期等关键词 | 平台准备回收桌面 | 主动结束会话，重新查询实例状态（status=3 会自动开机） |
+| `instance/start` 返回错误 | 实例可能已在开机中 | 不再直接失败，继续轮询状态；仍为关机态时 5 分钟后重发 |
+| `instance/connect` 偶发失败 | 一次性 token 申请抖动 | 最多重试 3 次（间隔 3 秒） |
+| MAIN 异常断开（1006） | 网络问题 | 15s→30→60→120→240→300s 指数退避，叠加 ±10% 抖动避免多账号扎堆 |
+| MAIN 正常关闭（1000/1001/1005）或 119/认证被拒 | 有人接管桌面 | 等待 `kick_wait_min`（默认 30）分钟再连，避免互踢 |
+
+其他细节：
+
+- 假鼠标通道 READY 后**立即发送首批**输入，之后每隔 `keepalive_move_sec` 秒在 `(keepalive_mouse_x, keepalive_mouse_y)` 附近画 20px 小方框（4 条、间隔 250ms、带 ±1px 抖动），不点击；
+- 配置热同步：程序运行中改 `config.json`，启用/停用账号、换 token、调鼠标间隔与坐标会在 `keepalive_sync_sec` 内生效；
+- 配置文件兼容 UTF-8 BOM（记事本另存为不会导致解析失败）；
+- `catchup_on_start=false` 现在真正表示“启动时不补跑”：若启动时当天签到时间已过，会跳过当天，次日再领。
+
+## 与原程序的差异
+
+- 保活不再是“定时查 instance/list”，而是维持真实 CLINK 长连接 + 假鼠标输入（已对本账号实测三通道 READY）。
+- 签到/保活接口统一使用 `x-token: <operationToken>` 请求头鉴权（已实测 200）；管理接口同样可用 Cookie/`x-token`。
+- `auto_restart` 字段保留兼容，但实例开关机现在由保活 worker 自动处理。
+- 实例开机等待窗口由 3 分钟放宽到 15 分钟（对齐平台 `timeoutAt=+900s`），避免冷启动时误判失败。
+
+## 已完成的测试（2026-12-09 / 2026-12-10 增强）
+
+- 编译环境：Go 1.27.4（便携安装于上级目录 go-env\，未改系统 PATH）
+- `go vet` 通过；单元测试覆盖：签到/保活接口、加密原语往返（GCM+AAD、RSA-OAEP、ECB、CBC）、JWT 解析、密码登录全链路、授权跳转、续期写回，以及 CLINK 协议（AES-CBC、SPICE 票据、link 帧布局、LOGIN_INFO、connectURL token 解析、退避序列）、实例状态决策、NOTIFY 关键字、假鼠标载荷、通道停滞判定、BOM 配置解析
+- 2026-12-10 自愈逻辑本地验证：配置热同步（停用 30 秒内停止 worker、重新启用后自动启动）、带 BOM 的 `config.json` 正常加载、按实例状态区分“开机/等待/直连”、退避抖动范围
+- 真实平台验证（2026-12-09）：
+  - 浏览器自动登录（CDP 读取 operationToken）已实现并自测
+  - 签到：`每日积分领取成功，余额 6613.15`
+  - **协议级保活实测打通**：`desktopId=25292147`、网关 `hbwh5b2-deskmgr.ctyun.cn:9011`，
+    `MAIN READY → LOGIN_INFO → MAIN_INIT session=… → DISPLAY/INPUTS READY → 假鼠标已启动`
+- 待观察：长时间运行的稳定性（服务端 1 小时空闲判定未公开，不能保证 100% 不被回收）
+
+## 编译（需 Go 1.21+）
+
+```powershell
+cd 天翼云签到保活Go版
+go build -ldflags "-s -w" -o TeleAgentGo.exe .
+```
+
+交叉编译（在任意平台产出 Windows exe）：
+
+```powershell
+$env:GOOS="windows"; $env:GOARCH="amd64"; go build -ldflags "-s -w" -o TeleAgentGo.exe .
+```
 
 ## 使用
 
-### 1. 拿到 operationToken
+1. 首次运行会在 exe 同目录生成 `config.json`；
+2. 登录超级协作：`TeleAgentGo.exe -login cowork -alias 我的云电脑`（自动打开登录窗口，扫码/一键登录后程序自动读取令牌）；
+3. 双击或命令行运行 `TeleAgentGo.exe` 常驻；日志在 `logs\teleagent-go.log`；
+4. 只想立即领一次积分：`TeleAgentGo.exe -once`；
+5. 开机自启：把 exe 快捷方式放进 `shell:startup`。
 
-登录 <https://agent.teleai.com.cn/teleagent> → F12 → Network → 任意一条 `/teleagent-manager/v1/...` 请求 → 复制请求头里的整段 `Cookie`。
+## 配置示例
 
-控制台只需要其中的 `operationToken`（约 29 天有效），粘贴整段也行，会自动提取。`operToken`、`consoleDataKey` 实测非必需。
-
-### 2. 添加账号
-
-登录控制台 → 顶部输入框粘贴 token + 备注名 → 「添加并启动」。
-
-每行会显示：健康度、实例状态（100 就绪 / 3 已回收）、三通道指示灯、心跳数、输入/ACK、运行时长。
-
-### 3. 打开云电脑桌面
-
-点行内**显示器图标**或抽屉里「打开桌面」：
-
-- 内嵌官方 Web 客户端，鼠标键盘直接可用；
-- 打开时保活自动 `stop` 让出会话，关闭后 4 秒自动恢复；
-- 顶栏可「重载」「新窗口打开」「关闭桌面」。
-
-### 4. 被踢保护
-
-你手动打开桌面 / 别的客户端接管时，保活会进入 **等待重连**，默认 30 分钟后再回来，界面显示倒计时。
-
-- 想立刻抢回来：点「立即重连」；
-- 想改等待时长：抽屉里「被踢等待(秒)」，或 `PATCH /api/accounts/:id {kickWaitSec}`，0 = 不等待。
-
-### 5. 命令行（单账号）
-
-```bash
-node keepalive/clink-keepalive.mjs --cookie "operationToken=..." --move 30
+```json
+{
+  "base_url": "https://agent.teleai.com.cn",
+  "auth_header": "x-token",
+  "claim_time": "08:05",
+  "catchup_on_start": true,
+  "stagger_sec": 8,
+  "keepalive_enabled": true,
+  "keepalive_interval_min": 15,
+  "keepalive_move_sec": 30,
+  "keepalive_mouse_x": 1180,
+  "keepalive_mouse_y": 680,
+  "keepalive_sync_sec": 60,
+  "kick_wait_min": 30,
+  "auto_restart": false,
+  "accounts": [
+    { "alias": "我的云电脑", "enabled": true, "sso_token": "粘贴 operationToken（约30天）" }
+  ]
+}
 ```
 
----
+> `keepalive_mouse_x/y` 是假鼠标的基准坐标，默认 (1180,680)，按自己云电脑的分辨率调整到桌面空白处即可；`keepalive_sync_sec` 控制配置热同步间隔（30–3600 秒）。
 
-## 配置
+## 已证实 / 未证实接口对照
 
-| 项 | 位置 | 默认 |
-|---|---|---|
-| 端口 / 监听地址 | 启动参数 `--port` / `--host` | `8787` / `127.0.0.1` |
-| 管理员口令 | `--password` 或界面齿轮 | — |
-| 假鼠标间隔 | 账号字段 `moveSec` | 30s |
-| 被踢等待 | 账号字段 `kickWaitSec` | 1800s |
-| 账号数据 | `keepalive/web/data/accounts.json` | 0600 |
-| 鉴权数据 | `keepalive/web/data/auth.json` | 0600 |
+| 接口 | 状态 |
+|---|---|
+| GET /superCowork/sapi/user/portal/companyStore/v3/checkDayTask?theme=light | 已证实（原程序字符串） |
+| GET /superCowork/sapi/user/portal/companyStore/checkTask?type=daily_login | 已证实 |
+| GET /superCowork/sapi/user/portal/companyStore/userCenter | 已证实 |
+| GET /teleagent-manager/v1/instance/list | 已证实（原程序日志） |
+| POST /teleagent-manager/v1/instance/restart {"id": …} | 已证实（原前端注释） |
+| GET www.teleai.com.cn/aicloud-api/upms/public/auth/authorize | 已实测（302 → master-auth） |
+| GET /teleai-api/upms/public/auth/getRsaPublicKey | 已实测（返回 keyId/publicKey） |
+| POST /teleai-api/upms/public/auth/accountNameLogin | 前端逆向 + 模拟服务端解密校验通过；真实账号待验证 |
+| POST /teleai-api/upms/public/captcha/get、/captcha/check | 前端逆向（AJ-Captcha blockPuzzle，AES-ECB） |
+| GET /console/api/upms/public/user/queryUserInfoByCode | 前端逆向（code 换用户信息） |
+| GET /console/api/account/sync | 前端逆向（换 access_token/refresh_token） |
+| POST /console/api/refresh-token {"refresh_token":…} | 已实测（接口存在，401 处理正确） |
+| GET /superCowork/sapi/api/v1/auth/session?code=… | 已实测（code 换 operationToken） |
+| GET /superCowork/sapi/cowork/auth?code=… | 已实测（授权回跳，写入 operationToken Cookie） |
+| GET /teleagent-manager/v1/instance/list（x-token） | 已实测 200，返回实例列表与状态 |
+| 签到/保活鉴权头 x-token: <operationToken> | 已实测 200（2026-12-09） |
+| 鉴权头 Authorization: Bearer + operToken | 控制台 API 使用；签到/保活不使用 |
+| status=2 表示过渡态、status=3 表示已关机/已回收、status=100 表示运行中 | 已实测（本程序据此自动开机并等待就绪） |
+| POST desk.ctyun.cn:8810/api/auth/client/negotiationEncKey | 已实测（RSA-2048 协商，返回加密的 eid/evalue） |
+| POST desk.ctyun.cn:8810/api/desktop/client/getConnectDataByToken | 已实测（匿名 + AES-256-CBC，返回桌面连接信息） |
+| CLINK 三通道（MAIN/DISPLAY/INPUTS）+ 心跳 + 假鼠标 | 已实测：全部 READY，MAIN_INIT 拿到 session，鼠标输入收到服务端 ACK |
 
-**这两个 json 里有明文 token 和口令哈希，已被 `.gitignore` 排除，切勿提交或外发。**
+## 风险提示
 
----
-
-## HTTP API
-
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/api/auth/me` | 当前登录态 |
-| POST | `/api/auth/login\|setup\|logout\|password` | 鉴权 |
-| GET | `/api/accounts` | 全部账号快照（状态/通道/心跳/输入/日志尾） |
-| POST | `/api/accounts` | `{name,cookie,moveSec,kickWaitSec}` 新增并启动 |
-| PATCH / DELETE | `/api/accounts/:id` | 改参数 / 删除 |
-| POST | `/api/accounts/:id/start\|stop\|check\|reconnect` | 启动 / 停止 / 查状态 / 立即重连 |
-| GET | `/api/accounts/:id/desktop` | 取桌面入口 URL |
-
----
-
-## 目录结构
-
-```
-keepalive/
-├─ clink-core.mjs        CLINK 协议：SPICE 票据、通道状态机、消息帧
-├─ clink-worker.mjs      单账号 worker：连接、三通道、心跳、输入、自愈、被踢退避
-├─ clink-keepalive.mjs   CLI 入口
-├─ ctyun-api.mjs         ctyun 传输层：RSA 协商 + AES 请求加密 + 签名头
-├─ auth.mjs              管理员鉴权：scrypt + HMAC 会话 + 限流
-├─ guest-keepalive.ps1   云电脑内部兜底（可选，guest 侧真实输入）
-└─ web/
-   ├─ server.mjs         纯 node:http 服务 + API
-   └─ public/            控制台前端（原生 JS，无构建）
-```
-
----
-
-## 常见问题
-
-**token 过期了**
-控制台对应账号变「异常」，换一条新的 `operationToken`（抽屉里改，或删除重建）。
-
-**实例一直 3（已回收）**
-worker 会自动 `start` 并等就绪；若长时间不动，点「查状态」看 `statusReason`。
-
-**桌面打不开 / 白屏**
-该项目依赖浏览器能访问 `pc.ctyun.cn`。纯内网或离线环境不可用——那需要自研画面解码，另说。
-
-**健康度闪「降级」**
-DISPLAY 通道会被服务端按空闲关闭，3 秒内自动重连；健康度有 90 秒宽限，偶尔闪一下属正常。
-
-**能开到局域网吗**
-可以 `--host 0.0.0.0`，但接口只有口令保护、没有 TLS。对外请套一层 HTTPS 反向代理，Cookie 才能加 `Secure`。
-
----
-
-## 安全与合规
-
-- 凭据仅存本机（`0600`，已 gitignore）；请勿把 `accounts.json` / `auth.json` 提交或发人。
-- 登录失败 5 次锁定 5 分钟；非 GET 请求校验 `Origin`。
-- 请只对自己有权使用的云电脑启用保活，并遵守云服务商的套餐与使用条款。
-- 协议实现依据官方前端 `main.1fb514.js`（版本 `204000200`）；厂商升级后可能失效，届时会以业务错误码的形式暴露。
+- config.json 内含账号 token，等同凭证，勿外传、勿提交到仓库。
+- 本工具用于维持本人账号的云电脑活跃，属规避平台资源回收策略的用法，可能触发平台风控，请自行评估。
+- 响应结构未全部实测，程序对未知结构做了容错（递归找关键字段），首次运行请观察日志确认领取/保活是否生效。

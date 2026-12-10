@@ -1,0 +1,24 @@
+{
+  "base_url": "https://agent.teleai.com.cn",
+  "auth_header": "x-token",
+  "claim_time": "08:05",
+  "catchup_on_start": true,
+  "stagger_sec": 8,
+  "keepalive_enabled": true,
+  "keepalive_interval_min": 15,
+  "keepalive_move_sec": 30,
+  "keepalive_mouse_x": 1180,
+  "keepalive_mouse_y": 680,
+  "keepalive_sync_sec": 60,
+  "kick_wait_min": 30,
+  "auto_restart": false,
+  "accounts": [
+    {
+      "alias": "我的云电脑",
+      "enabled": true,
+      "sso_token": "在这里粘贴 operationToken（约 30 天有效）",
+      "token": "",
+      "refresh_token": ""
+    }
+  ]
+}
