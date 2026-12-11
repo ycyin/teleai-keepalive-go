@@ -35,6 +35,8 @@ git checkout go
 | 会话自愈 | MAIN_INIT 超时、辅助通道停滞、认证被拒（含 BAD_CONNECTION_ID）时自动重建会话；单通道断开 3 秒后单独重连；服务端 NOTIFY 提示回收时主动刷新实例状态 |
 | 自动恢复 | 实例被回收（status=3 或未收录状态）时自动开机并等待就绪（最长 15 分钟，5 分钟后重发开机）；被其他客户端接管时退避 `kick_wait_min` 分钟再重连，避免互踢；网络异常按 15s→5min 指数退避（带 ±10% 抖动） |
 | 状态巡检 | 每 `keepalive_interval_min`（默认 15）分钟查一次实例列表，日志输出各实例状态 |
+| 管理端活跃保活 | 每 `manager_interval_sec`（默认 60）秒调用 `instance/list` + `heartbeat` + `refresh`，刷新平台的“长时间未活跃”计时；发现实例已关机（status=3）自动 `start`。治理平台约 60 分钟自动关机 |
+| 本机守护 | 每 `host_guard_interval_sec`（默认 600）秒确保 `clipa` 服务运行、电源按钮为“关机/睡眠”；启动时和运行中记录 1074/41/6008 关机事件，便于定位 |
 | 配置热同步 | 每 `keepalive_sync_sec`（默认 60）秒重读配置：新启用/补令牌的账号自动启动，停用账号自动停止，鼠标间隔与坐标改动即时生效，无需重启 |
 
 ## 登录获取令牌（重点）
@@ -138,12 +140,39 @@ git checkout go
 - 签到/保活接口统一使用 `x-token: <operationToken>` 请求头鉴权（已实测 200）；管理接口同样可用 Cookie/`x-token`。
 - `auto_restart` 字段保留兼容，但实例开关机现在由保活 worker 自动处理。
 - 实例开机等待窗口由 3 分钟放宽到 15 分钟（对齐平台 `timeoutAt=+900s`），避免冷启动时误判失败。
+- 平台“长时间未活跃自动关机”的处置已内置：管理端心跳 + 本机守护 + 关机事件记录，不再依赖外部 PowerShell 看门狗。
+
+## 云电脑反复关机：原因与内置修复（2026-12-11）
+
+**不是本机故障，也不是保活程序导致。** System 日志 1074 记录：由 `clipa.win.exe`
+以 `NT AUTHORITY\SYSTEM` 身份发起“计划内关机”。`clipa` 是云电脑平台的 QEMU Guest Agent
+（`C:\Program Files (x86)\ctyun\clipa\clipa.win.exe`）。实测每次开机后约 **60 分钟**触发一次，
+对应 TeleAgent 前端文案“TeleAgent云电脑长时间未活跃已关机”。
+
+**不要拦截 `guest-shutdown`。** 把 clipa 命令表里的 `guest-shutdown` 改名后，平台会升级为
+强制断电（Kernel-Power 41），既不能阻止关机，还增加文件系统损坏风险。程序只保证 clipa 服务
+正常运行，不修改其二进制。
+
+程序启动后自动执行：
+
+1. 管理端每 `manager_interval_sec` 秒：`instance/list` → `heartbeat` → `refresh`；
+2. 实例 `status=3`（已关机）时调用 `instance/start`，两次开机请求至少间隔 5 分钟；
+3. 每 `host_guard_interval_sec` 秒检查 `clipa` 服务与电源按钮动作（电源=关机，睡眠=睡眠）；
+4. 启动时回看最近 2 小时的 1074/41/6008 事件，运行中每轮扫描新增事件，写入 `logs\teleagent-go.log`。
+
+若开机满 60 分钟仍被关机，说明平台只看“云端任务/AI 会话”而不看接口心跳，可改用：
+
+- 在控制台关闭“空闲关机/定时关机”，或配置定时开机；
+- 在另一台常开的机器上定时调用 `POST /teleagent-manager/v1/instance/start`（`deploy\poweron-external.ps1`）；
+- 在 TeleAgent 里每 30–50 分钟发起一个小任务（官方文案：“重新发起云端任务可激活云电脑”）。
+
 
 ## 已完成的测试（2026-12-09 / 2026-12-10 增强）
 
 - 编译环境：Go 1.27.4（便携安装于上级目录 go-env\，未改系统 PATH）
 - `go vet` 通过；单元测试覆盖：签到/保活接口、加密原语往返（GCM+AAD、RSA-OAEP、ECB、CBC）、JWT 解析、密码登录全链路、授权跳转、续期写回，以及 CLINK 协议（AES-CBC、SPICE 票据、link 帧布局、LOGIN_INFO、connectURL token 解析、退避序列）、实例状态决策、NOTIFY 关键字、假鼠标载荷、通道停滞判定、BOM 配置解析
 - 2026-12-10 自愈逻辑本地验证：配置热同步（停用 30 秒内停止 worker、重新启用后自动启动）、带 BOM 的 `config.json` 正常加载、按实例状态区分“开机/等待/直连”、退避抖动范围
+- 2026-12-11 管理端保活验证（Go 1.27.5）：`instance/list` → `heartbeat` → `refresh` 均 200，实例 status=100；`status=3` 自动开机逻辑沿用原有轮询；本机守护可拉起 clipa、设置电源按钮；关机事件 1074/41/6008 已能从 Windows 事件日志读出并写入日志
 - 真实平台验证（2026-12-09）：
   - 浏览器自动登录（CDP 读取 operationToken）已实现并自测
   - 签到：`每日积分领取成功，余额 6613.15`
@@ -170,7 +199,7 @@ $env:GOOS="windows"; $env:GOARCH="amd64"; go build -ldflags "-s -w" -o TeleAgent
 2. 登录超级协作：`TeleAgentGo.exe -login cowork -alias 我的云电脑`（自动打开登录窗口，扫码/一键登录后程序自动读取令牌）；
 3. 双击或命令行运行 `TeleAgentGo.exe` 常驻；日志在 `logs\teleagent-go.log`；
 4. 只想立即领一次积分：`TeleAgentGo.exe -once`；
-5. 开机自启：把 exe 快捷方式放进 `shell:startup`。
+5. 开机自启：把 exe 快捷方式放进 `shell:startup`；或使用 `deploy\watchdog.ps1` + 计划任务（每分钟检查进程，掉线自动拉起）。看门狗现在只负责“让程序活着”，所有保活/管理端心跳/本机守护都由程序内部完成。
 
 ## 配置示例
 
@@ -189,6 +218,11 @@ $env:GOOS="windows"; $env:GOARCH="amd64"; go build -ldflags "-s -w" -o TeleAgent
   "keepalive_sync_sec": 60,
   "kick_wait_min": 30,
   "auto_restart": false,
+  "manager_keepalive": true,
+  "manager_interval_sec": 60,
+  "host_guard": true,
+  "host_guard_interval_sec": 600,
+  "shutdown_event_log": true,
   "accounts": [
     { "alias": "我的云电脑", "enabled": true, "sso_token": "粘贴 operationToken（约30天）" }
   ]
@@ -196,6 +230,7 @@ $env:GOOS="windows"; $env:GOARCH="amd64"; go build -ldflags "-s -w" -o TeleAgent
 ```
 
 > `keepalive_mouse_x/y` 是假鼠标的基准坐标，默认 (1180,680)，按自己云电脑的分辨率调整到桌面空白处即可；`keepalive_sync_sec` 控制配置热同步间隔（30–3600 秒）。
+> `manager_keepalive` 默认开启，负责刷新平台活跃计时；`host_guard` 默认开启，仅在 Windows 上生效（clipa 服务 + 电源按钮 + 关机事件），非 Windows 自动跳过。
 
 ## 已证实 / 未证实接口对照
 

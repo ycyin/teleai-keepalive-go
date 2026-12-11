@@ -12,11 +12,16 @@
   "keepalive_sync_sec": 60,
   "kick_wait_min": 30,
   "auto_restart": false,
+  "manager_keepalive": true,
+  "manager_interval_sec": 60,
+  "host_guard": true,
+  "host_guard_interval_sec": 600,
+  "shutdown_event_log": true,
   "accounts": [
     {
       "alias": "我的云电脑",
       "enabled": true,
-      "sso_token": "在这里粘贴 operationToken（约 30 天有效）",
+      "sso_token": "（粘贴 operationToken，约 30 天有效）",
       "token": "",
       "refresh_token": ""
     }

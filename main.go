@@ -47,19 +47,26 @@ type Account struct {
 }
 
 type Config struct {
-	BaseURL              string    `json:"base_url"`
-	AuthHeader           string    `json:"auth_header"`
-	ClaimTime            string    `json:"claim_time"`
-	CatchupOnStart       bool      `json:"catchup_on_start"`
-	StaggerSec           int       `json:"stagger_sec"`
-	KeepaliveEnabled     bool      `json:"keepalive_enabled"`
-	KeepaliveIntervalMin int       `json:"keepalive_interval_min"`
-	KeepaliveMoveSec     int       `json:"keepalive_move_sec,omitempty"`
-	KeepaliveMouseX      int       `json:"keepalive_mouse_x,omitempty"`
-	KeepaliveMouseY      int       `json:"keepalive_mouse_y,omitempty"`
-	KeepaliveSyncSec     int       `json:"keepalive_sync_sec,omitempty"`
-	KickWaitMin          int       `json:"kick_wait_min,omitempty"`
-	AutoRestart          bool      `json:"auto_restart"`
+	BaseURL              string `json:"base_url"`
+	AuthHeader           string `json:"auth_header"`
+	ClaimTime            string `json:"claim_time"`
+	CatchupOnStart       bool   `json:"catchup_on_start"`
+	StaggerSec           int    `json:"stagger_sec"`
+	KeepaliveEnabled     bool   `json:"keepalive_enabled"`
+	KeepaliveIntervalMin int    `json:"keepalive_interval_min"`
+	KeepaliveMoveSec     int    `json:"keepalive_move_sec,omitempty"`
+	KeepaliveMouseX      int    `json:"keepalive_mouse_x,omitempty"`
+	KeepaliveMouseY      int    `json:"keepalive_mouse_y,omitempty"`
+	KeepaliveSyncSec     int    `json:"keepalive_sync_sec,omitempty"`
+	KickWaitMin          int    `json:"kick_wait_min,omitempty"`
+	AutoRestart          bool   `json:"auto_restart"`
+	// 管理端活跃保活：平台约 60 分钟未检测到活跃会关机，接口心跳可刷新计时。
+	ManagerKeepalive   bool `json:"manager_keepalive"`
+	ManagerIntervalSec int  `json:"manager_interval_sec,omitempty"`
+	// 本机守护：保证 clipa 服务运行、电源按钮动作正确、记录关机事件。
+	HostGuard            bool      `json:"host_guard"`
+	HostGuardIntervalSec int       `json:"host_guard_interval_sec,omitempty"`
+	ShutdownEventLog     bool      `json:"shutdown_event_log"`
 	Accounts             []Account `json:"accounts"`
 }
 
@@ -78,6 +85,11 @@ func defaultConfig() *Config {
 		KeepaliveSyncSec:     60,
 		KickWaitMin:          30,
 		AutoRestart:          false,
+		ManagerKeepalive:     true,
+		ManagerIntervalSec:   60,
+		HostGuard:            true,
+		HostGuardIntervalSec: 600,
+		ShutdownEventLog:     true,
 		Accounts:             []Account{{Alias: "账号1", Enabled: false, Token: ""}},
 	}
 }
@@ -130,6 +142,18 @@ func loadConfig(path string) (*Config, error) {
 	}
 	if cfg.StaggerSec < 0 {
 		cfg.StaggerSec = 0
+	}
+	if cfg.ManagerIntervalSec < 30 {
+		cfg.ManagerIntervalSec = 60
+	}
+	if cfg.ManagerIntervalSec > 3600 {
+		cfg.ManagerIntervalSec = 3600
+	}
+	if cfg.HostGuardIntervalSec < 60 {
+		cfg.HostGuardIntervalSec = 600
+	}
+	if cfg.HostGuardIntervalSec > 3600 {
+		cfg.HostGuardIntervalSec = 3600
 	}
 	return cfg, nil
 }
@@ -508,6 +532,8 @@ func main() {
 	log.Printf("天翼云签到保活 Go 版已启动：签到 %s，保活间隔 %d 分钟（开关=%v，配置同步 %d 秒，假鼠标 %d,%d），账号 %d 个",
 		cfg.ClaimTime, cfg.KeepaliveIntervalMin, cfg.KeepaliveEnabled, cfg.KeepaliveSyncSec,
 		cfg.KeepaliveMouseX, cfg.KeepaliveMouseY, len(cfg.Accounts))
+	log.Printf("管理端活跃保活=%v（每 %d 秒 heartbeat + refresh，关机自动开机），本机守护=%v（每 %d 秒）",
+		cfg.ManagerKeepalive, cfg.ManagerIntervalSec, cfg.HostGuard, cfg.HostGuardIntervalSec)
 
 	if cfg.CatchupOnStart {
 		log.Printf("启动补跑一次（已领过会自动跳过）")
@@ -528,6 +554,14 @@ func main() {
 	refreshAll(cfg, *configPath)
 	refreshNext = time.Now().Add(6 * time.Hour)
 
+	var manager *managerWorker
+	if cfg.ManagerKeepalive {
+		manager = startManagerKeepalive(*configPath)
+	}
+	if cfg.HostGuard {
+		startHostGuard(time.Duration(cfg.HostGuardIntervalSec)*time.Second, cfg.ShutdownEventLog)
+	}
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	tick := time.NewTicker(30 * time.Second)
@@ -537,6 +571,9 @@ func main() {
 		select {
 		case <-sig:
 			log.Printf("收到退出信号，再见")
+			if manager != nil {
+				manager.Stop()
+			}
 			stopKeepaliveWorkers()
 			return
 		case now := <-tick.C:

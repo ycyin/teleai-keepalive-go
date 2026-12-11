@@ -574,10 +574,11 @@ func instanceNeedsStart(status int) bool {
 }
 
 func statusReasonSuffix(inst map[string]interface{}) string {
-	if reason := jsonString(inst["statusReason"]); reason != "" {
-		return "，原因：" + truncate(reason, 80)
+	reason := jsonString(inst["statusReason"])
+	if reason == "" || reason == "0" {
+		return ""
 	}
-	return ""
+	return "，原因：" + truncate(reason, 80)
 }
 
 // startInstance 发起开机。start 报错不视为致命：实例可能已在开机中，
