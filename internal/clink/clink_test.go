@@ -1,4 +1,4 @@
-package main
+package clink
 
 import (
 	"bytes"
@@ -9,23 +9,9 @@ import (
 	"encoding/binary"
 	"testing"
 	"time"
-)
 
-func TestAESCBCText(t *testing.T) {
-	key := []byte("0123456789abcdef0123456789abcdef")
-	plain := []byte(`{"connectToken":"abc","osType":"windows","名称":"云电脑"}`)
-	enc, err := aesEncryptCBC(plain, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dec, err := aesDecryptCBC(enc, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(dec, plain) {
-		t.Fatalf("AES 往返不一致: %s", dec)
-	}
-}
+	"github.com/ycyin/teleai-keepalive-go/internal/config"
+)
 
 func TestSpiceTicket(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 1024)
@@ -95,70 +81,12 @@ func TestClinkLoginInfo(t *testing.T) {
 	}
 }
 
-func TestExtractConnectToken(t *testing.T) {
-	cases := map[string]string{
-		"https://pc.ctyun.cn/#/fullview?token=abc123": "abc123",
-		"https://pc.ctyun.cn/?token=xyz":              "xyz",
-		"https://pc.ctyun.cn/#/x?token=1&foo=2":       "1",
-		"token=rawvalue&x=1":                          "rawvalue",
-		"":                                            "",
-	}
-	for in, want := range cases {
-		if got := extractConnectToken(in); got != want {
-			t.Errorf("extractConnectToken(%q)=%q, want %q", in, got, want)
-		}
-	}
-}
-
-func TestNormalizeCookie(t *testing.T) {
-	const tok = "Em9xR4:eyJhbGciOiJIUzI1NiJ9.abc.def"
-	cases := map[string]string{
-		tok:                                    "operationToken=" + tok,
-		"operationToken=" + tok:                "operationToken=" + tok,
-		"a=1; operationToken=" + tok + "; b=2": "operationToken=" + tok,
-	}
-	for in, want := range cases {
-		if got := normalizeCookie(in); got != want {
-			t.Errorf("normalizeCookie(%q)=%q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestBackoffDelay(t *testing.T) {
 	want := []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute}
 	for i := 1; i <= len(want); i++ {
 		if got := backoffDelay(i); got != want[i-1] {
 			t.Errorf("backoffDelay(%d)=%v, want %v", i, got, want[i-1])
 		}
-	}
-}
-
-func TestInstanceStatusPlan(t *testing.T) {
-	cases := []struct {
-		status       int
-		needsStart   bool
-		transitional bool
-	}{
-		{3, true, false},    // 已关机/已回收 → 开机
-		{2, false, true},    // 过渡中 → 等待
-		{1, false, true},    // 创建中 → 等待
-		{4, false, true},    // 启动中 → 等待
-		{5, false, true},    // 开机中 → 等待
-		{6, false, true},    // 重启中 → 等待
-		{7, false, true},    // 重置中 → 等待
-		{100, false, false}, // 运行中 → 直接连接
-		{9, true, false},    // 未收录状态 → 尝试开机
-	}
-	for _, c := range cases {
-		if got := instanceNeedsStart(c.status); got != c.needsStart {
-			t.Errorf("instanceNeedsStart(%d)=%v, want %v", c.status, got, c.needsStart)
-		}
-		if got := instanceTransitional(c.status); got != c.transitional {
-			t.Errorf("instanceTransitional(%d)=%v, want %v", c.status, got, c.transitional)
-		}
-	}
-	if instanceStatusName(100) != "运行中" || instanceStatusName(3) != "已关机/已回收" {
-		t.Fatalf("状态名称不符: %s / %s", instanceStatusName(100), instanceStatusName(3))
 	}
 }
 
@@ -318,7 +246,7 @@ func TestNoteRapidClose(t *testing.T) {
 }
 
 func TestKeepaliveParamsDefaults(t *testing.T) {
-	cfg := &Config{}
+	cfg := &config.Config{}
 	move, x, y, kick := keepaliveParams(cfg)
 	if move != 30 || x != 1180 || y != 680 || kick != 30*time.Minute {
 		t.Fatalf("默认保活参数不符: %d %d %d %v", move, x, y, kick)

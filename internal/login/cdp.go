@@ -2,7 +2,7 @@
 // 用户扫码/一键登录后由程序自动读取 operationToken，无需再按 F12 复制 Cookie。
 //
 // 只需标准库：这里手写了一个最小的 WebSocket 客户端（仅用于本机 DevTools 回环连接）。
-package main
+package login
 
 import (
 	"bufio"
@@ -23,6 +23,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ycyin/teleai-keepalive-go/internal/agent"
+	"github.com/ycyin/teleai-keepalive-go/internal/config"
 )
 
 // findBrowser 返回本机可用的 Chrome/Edge 可执行文件路径；找不到返回空串。
@@ -335,7 +338,7 @@ func (w *wsConn) evalString(id int, expr string) (string, error) {
 
 // loginCoworkAuto 用专用浏览器打开授权页，轮询页面 Cookie 自动取 token。
 // 成功会直接写入配置；任何失败都返回错误，由调用方回退到粘贴方式。
-func loginCoworkAuto(cfg *Config, configPath, alias, authURL, browser string) error {
+func loginCoworkAuto(cfg *config.Config, configPath, alias, authURL, browser string) error {
 	port := freePort()
 	profile := filepath.Join(os.TempDir(), fmt.Sprintf("teleagent-login-%d", time.Now().UnixNano()))
 	if err := os.MkdirAll(profile, 0700); err != nil {
@@ -390,7 +393,7 @@ func loginCoworkAuto(cfg *Config, configPath, alias, authURL, browser string) er
 		nextID++
 		if err == nil {
 			if tok, _ := extractCoworkToken(cookie); tok != "" {
-				if sapiTokenWorks(cfg, tok) {
+				if agent.SapiTokenWorks(cfg, tok) {
 					if err := saveSSOToken(configPath, alias, tok); err != nil {
 						return err
 					}

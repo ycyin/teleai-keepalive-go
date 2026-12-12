@@ -11,7 +11,7 @@
 //   - 服务端 NOTIFY 提示回收/关机时主动重取实例状态（status=3 自动开机）；
 //   - 假鼠标坐标可配置、带轻微抖动，通道就绪立即发首批；
 //   - 配置文件热同步：账号启用/停用、鼠标间隔与坐标改动无需重启程序。
-package main
+package clink
 
 import (
 	"encoding/binary"
@@ -22,6 +22,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ycyin/teleai-keepalive-go/internal/agent"
+	"github.com/ycyin/teleai-keepalive-go/internal/config"
+	"github.com/ycyin/teleai-keepalive-go/internal/desktop"
+	"github.com/ycyin/teleai-keepalive-go/internal/util"
 )
 
 const (
@@ -44,7 +49,7 @@ const (
 )
 
 type kaWorker struct {
-	cfg        *Config
+	cfg        *config.Config
 	alias      string
 	configPath string
 	deviceCode string
@@ -65,7 +70,7 @@ type kaWorker struct {
 
 type kaSession struct {
 	w    *kaWorker
-	info *connInfo
+	info *desktop.ConnInfo
 
 	common clinkCommon
 
@@ -160,13 +165,13 @@ func (w *kaWorker) sleep(d time.Duration) bool {
 
 // currentToken 每次重连时重新读配置，重新登录后无需重启程序。
 func (w *kaWorker) currentToken() string {
-	cfg, err := loadConfig(w.configPath)
+	cfg, err := config.Load(w.configPath)
 	if err != nil {
 		return ""
 	}
 	for _, a := range cfg.Accounts {
 		if a.Alias == w.alias && a.Enabled {
-			return sapiToken(a)
+			return agent.SapiToken(a)
 		}
 	}
 	return ""
@@ -197,9 +202,9 @@ func (w *kaWorker) loop() {
 			continue
 		}
 
-		info, err := fetchConn(w.cfg, token, w.logf)
+		info, err := desktop.FetchConn(w.cfg, token, w.logf)
 		if err != nil {
-			if errors.Is(err, errAuthExpired) {
+			if errors.Is(err, agent.ErrAuthExpired) {
 				w.logf("凭证失效：%v（请重新运行 -login cowork）", err)
 				if w.sleep(60 * time.Second) {
 					return
@@ -208,7 +213,7 @@ func (w *kaWorker) loop() {
 			}
 			netFailures++
 			d := jitterDur(backoffDelay(netFailures))
-			w.logf("获取连接信息失败：%v；%s 后重试", err, humanDur(d))
+			w.logf("获取连接信息失败：%v；%s 后重试", err, util.HumanDur(d))
 			if w.sleep(d) {
 				return
 			}
@@ -221,26 +226,26 @@ func (w *kaWorker) loop() {
 		case resStopped:
 			return
 		case resKicked:
-			w.logf("会话被其他客户端接管/服务端关闭，等待 %s 后重连（避免顶掉手动连接）", humanDur(w.kickDelay()))
+			w.logf("会话被其他客户端接管/服务端关闭，等待 %s 后重连（避免顶掉手动连接）", util.HumanDur(w.kickDelay()))
 			if w.sleep(w.kickDelay()) {
 				return
 			}
 		case resAuth:
-			w.logf("认证被拒（可能有人正在使用云电脑），等待 %s 后重连", humanDur(w.kickDelay()))
+			w.logf("认证被拒（可能有人正在使用云电脑），等待 %s 后重连", util.HumanDur(w.kickDelay()))
 			if w.sleep(w.kickDelay()) {
 				return
 			}
 		case resStale:
 			netFailures++
 			d := jitterDur(backoffDelay(netFailures))
-			w.logf("会话已失效，%s 后重新获取连接信息", humanDur(d))
+			w.logf("会话已失效，%s 后重新获取连接信息", util.HumanDur(d))
 			if w.sleep(d) {
 				return
 			}
 		case resError:
 			netFailures++
 			d := jitterDur(backoffDelay(netFailures))
-			w.logf("连接异常断开，%s 后重连", humanDur(d))
+			w.logf("连接异常断开，%s 后重连", util.HumanDur(d))
 			if w.sleep(d) {
 				return
 			}
@@ -248,7 +253,7 @@ func (w *kaWorker) loop() {
 	}
 }
 
-func (w *kaWorker) runSession(info *connInfo) kaResult {
+func (w *kaWorker) runSession(info *desktop.ConnInfo) kaResult {
 	s := &kaSession{
 		w:           w,
 		info:        info,
@@ -268,7 +273,7 @@ func (w *kaWorker) runSession(info *connInfo) kaResult {
 		CA:         info.DesktopInfo.CaCert,
 		Cert:       info.DesktopInfo.ClientCert,
 		Key:        info.DesktopInfo.ClientKey,
-		ServerName: info.DesktopInfo.InternalIP + ":" + itoa(info.DesktopInfo.InternalPort),
+		ServerName: info.DesktopInfo.InternalIP + ":" + util.Itoa(info.DesktopInfo.InternalPort),
 	}
 
 	w.curMu.Lock()
@@ -309,7 +314,7 @@ func (w *kaWorker) runSession(info *connInfo) kaResult {
 		}
 	}
 	s.w.logf("本次会话结束（持续 %s）：心跳发送 MAIN=%d DISPLAY=%d INPUTS=%d；心跳响应 %d/%d/%d；鼠标发送 %d / ACK %d",
-		humanDur(time.Since(s.startedAt)),
+		util.HumanDur(time.Since(s.startedAt)),
 		s.channelHeartbeats("MAIN"), s.channelHeartbeats("DISPLAY"), s.channelHeartbeats("INPUTS"),
 		s.channelAcks("MAIN"), s.channelAcks("DISPLAY"), s.channelAcks("INPUTS"),
 		atomic.LoadInt64(&s.sentCount), atomic.LoadInt64(&s.ackCount))
@@ -366,7 +371,7 @@ func (s *kaSession) startStats() {
 				return
 			case <-t.C:
 				s.w.logf("保活中（已运行 %s，重连 %d 次）：心跳发送 MAIN=%d DISPLAY=%d INPUTS=%d；响应 %d/%d/%d；鼠标发送 %d / ACK %d",
-					humanDur(time.Since(s.startedAt)), s.w.reconnects.Load(),
+					util.HumanDur(time.Since(s.startedAt)), s.w.reconnects.Load(),
 					s.channelHeartbeats("MAIN"), s.channelHeartbeats("DISPLAY"), s.channelHeartbeats("INPUTS"),
 					s.channelAcks("MAIN"), s.channelAcks("DISPLAY"), s.channelAcks("INPUTS"),
 					atomic.LoadInt64(&s.sentCount), atomic.LoadInt64(&s.ackCount))
@@ -442,7 +447,7 @@ func (s *kaSession) startMain() {
 	}
 	main.onNotify = func(ch *clinkChannel, msg string) {
 		if notifyCritical(msg) {
-			w.logf("服务端通知会话即将结束（%s），重建会话以刷新实例状态", truncate(msg, 80))
+			w.logf("服务端通知会话即将结束（%s），重建会话以刷新实例状态", util.Truncate(msg, 80))
 			s.stale.Store(true)
 			s.finish()
 		}
@@ -513,7 +518,7 @@ func (s *kaSession) startDisplay() {
 		if !displayThreadDead(msg) {
 			return
 		}
-		s.w.logf("DISPLAY 显示线程已被服务端回收（%s），重建整条会话", truncate(msg, 80))
+		s.w.logf("DISPLAY 显示线程已被服务端回收（%s），重建整条会话", util.Truncate(msg, 80))
 		s.stale.Store(true)
 		s.finish()
 	}
@@ -624,7 +629,7 @@ func (s *kaSession) scheduleRestart(name string) {
 	s.auxPending[name] = true
 	s.auxMu.Unlock()
 
-	s.w.logf("%s 断开，%s 后单独重连…", name, humanDur(kaRestartDelay))
+	s.w.logf("%s 断开，%s 后单独重连…", name, util.HumanDur(kaRestartDelay))
 	go func() {
 		defer func() {
 			s.auxMu.Lock()
@@ -718,7 +723,7 @@ func (s *kaSession) startSupervise() {
 				if !s.initOK.Load() {
 					if readyAt := s.mainReadyAt.Load(); readyAt > 0 &&
 						time.Since(time.Unix(0, readyAt)) > kaInitTimeout {
-						s.w.logf("MAIN 就绪后 %s 仍未收到 MAIN_INIT，重建会话", humanDur(kaInitTimeout))
+						s.w.logf("MAIN 就绪后 %s 仍未收到 MAIN_INIT，重建会话", util.HumanDur(kaInitTimeout))
 						s.stale.Store(true)
 						s.finish()
 						return
@@ -726,13 +731,13 @@ func (s *kaSession) startSupervise() {
 					continue
 				}
 				if display == nil || s.channelStuck(display, kaAuxDownLimit) {
-					s.w.logf("DISPLAY 停滞超过 %s，重建会话", humanDur(kaAuxDownLimit))
+					s.w.logf("DISPLAY 停滞超过 %s，重建会话", util.HumanDur(kaAuxDownLimit))
 					s.stale.Store(true)
 					s.finish()
 					return
 				}
 				if inputs == nil || s.channelStuck(inputs, kaAuxDownLimit) {
-					s.w.logf("INPUTS 停滞超过 %s，重建会话", humanDur(kaAuxDownLimit))
+					s.w.logf("INPUTS 停滞超过 %s，重建会话", util.HumanDur(kaAuxDownLimit))
 					s.stale.Store(true)
 					s.finish()
 					return
@@ -781,7 +786,7 @@ func (s *kaSession) startMouse(ch *clinkChannel) {
 	if mode == 2 {
 		typ = 112
 	}
-	s.w.logf("INPUTS 就绪，假鼠标每 %s 发送一次（基准点 %d,%d）", humanDur(moveSec), baseX, baseY)
+	s.w.logf("INPUTS 就绪，假鼠标每 %s 发送一次（基准点 %d,%d）", util.HumanDur(moveSec), baseX, baseY)
 
 	ring := [4][2]int{{0, 0}, {20, 0}, {20, 20}, {0, 20}}
 	send := func(step int) bool {
@@ -886,7 +891,7 @@ var kaRegistry = struct {
 }{m: map[string]*kaWorker{}}
 
 // keepaliveParams 从配置里取保活参数并兜底。
-func keepaliveParams(cfg *Config) (moveSec, mouseX, mouseY int, kick time.Duration) {
+func keepaliveParams(cfg *config.Config) (moveSec, mouseX, mouseY int, kick time.Duration) {
 	moveSec = cfg.KeepaliveMoveSec
 	if moveSec <= 0 {
 		moveSec = 30
@@ -907,11 +912,11 @@ func keepaliveParams(cfg *Config) (moveSec, mouseX, mouseY int, kick time.Durati
 	return
 }
 
-// syncKeepaliveWorkers 按最新配置增删 worker：
+// SyncWorkers 按最新配置增删 worker：
 // 新启用/刚登录的账号自动启动，停用/删除的账号自动停止，参数改动即时生效。
 // 返回本次使用的配置，便于主循环同步签到等其它热更新字段。
-func syncKeepaliveWorkers(cfg *Config, configPath string) *Config {
-	latest, err := loadConfig(configPath)
+func SyncWorkers(cfg *config.Config, configPath string) *config.Config {
+	latest, err := config.Load(configPath)
 	if err != nil {
 		kaRegistry.mu.Lock()
 		if msg := err.Error(); msg != kaRegistry.lastErr {
@@ -926,10 +931,10 @@ func syncKeepaliveWorkers(cfg *Config, configPath string) *Config {
 		kaRegistry.mu.Unlock()
 	}
 
-	desired := map[string]Account{}
+	desired := map[string]config.Account{}
 	if latest.KeepaliveEnabled {
 		for _, a := range latest.Accounts {
-			if a.Enabled && sapiToken(a) != "" {
+			if a.Enabled && agent.SapiToken(a) != "" {
 				desired[a.Alias] = a
 			}
 		}
@@ -952,7 +957,7 @@ func syncKeepaliveWorkers(cfg *Config, configPath string) *Config {
 			cfg:        latest,
 			alias:      alias,
 			configPath: configPath,
-			deviceCode: randomDeviceCode(),
+			deviceCode: util.RandomDeviceCode(),
 			stopCh:     make(chan struct{}),
 		}
 		w.moveSec.Store(int64(moveSec))
@@ -984,11 +989,13 @@ func syncKeepaliveWorkers(cfg *Config, configPath string) *Config {
 	return latest
 }
 
-func startKeepaliveWorkers(cfg *Config, configPath string) {
-	syncKeepaliveWorkers(cfg, configPath)
+// StartWorkers 启动与当前配置匹配的保活 worker。
+func StartWorkers(cfg *config.Config, configPath string) {
+	SyncWorkers(cfg, configPath)
 }
 
-func stopKeepaliveWorkers() {
+// StopWorkers 停止全部保活 worker。
+func StopWorkers() {
 	kaRegistry.mu.Lock()
 	workers := make([]*kaWorker, 0, len(kaRegistry.m))
 	for k, w := range kaRegistry.m {
@@ -1030,36 +1037,4 @@ func jitterDur(d time.Duration) time.Duration {
 		v = int64(time.Second)
 	}
 	return time.Duration(v)
-}
-
-func humanDur(d time.Duration) string {
-	if d < 0 {
-		d = 0
-	}
-	if d >= time.Minute {
-		return itoa(int(d/time.Minute)) + " 分钟"
-	}
-	return itoa(int(d/time.Second)) + " 秒"
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		b[i] = '-'
-	}
-	return string(b[i:])
 }

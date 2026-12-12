@@ -1,33 +1,28 @@
-// 登录与令牌续期模块
+// Package login 负责登录与令牌续期。
 //
 // 接口依据：对平台公开前端（agent.teleai.com.cn 与 www.teleai.com.cn/master-auth）的静态分析。
 //
 // 密码登录（www.teleai.com.cn，统一认证）：
-//   GET  /teleai-api/upms/public/auth/getRsaPublicKey            取服务端 RSA 公钥 {keyId, publicKey}
-//   POST /teleai-api/upms/public/captcha/get                     滑块验证码取图 {captchaType:"blockPuzzle"}
-//   POST /teleai-api/upms/public/captcha/check                   滑块校验 {captchaType, pointJson(AES-ECB), token}
-//   POST /teleai-api/upms/public/auth/accountNameLogin           密码登录（混合加密，见下）
-//   POST /teleai-api/upms/public/operUser/getLoginUser           取登录用户信息（会话 cookie）
 //
-// 混合加密协议（逆向自 accountEncrypt 模块）：
-//   随机 AES-128 密钥 + 12 字节 IV；AAD = "loginName=..&keyId=..&timestamp=..&requestId=..&clientId=.."
-//   正文 AES-128-GCM(tag 16B)，ciphertext 与 tag 分开 base64；
-//   encryptedKeyIv = RSA-OAEP-SHA256(服务端公钥, AESkey(16B)||IV(12B)) base64；
-//   另附客户端自生成 RSA-2048 公钥(SPKI base64)，服务端用它加密回传会话 aesKey；
-//   响应 data.aesKey 用客户端私钥 RSA-OAEP-SHA256 解密，data.aesIv 为 hex。
+//	GET  /teleai-api/upms/public/auth/getRsaPublicKey            取服务端 RSA 公钥 {keyId, publicKey}
+//	POST /teleai-api/upms/public/captcha/get                     滑块验证码取图 {captchaType:"blockPuzzle"}
+//	POST /teleai-api/upms/public/captcha/check                   滑块校验 {captchaType, pointJson(AES-ECB), token}
+//	POST /teleai-api/upms/public/auth/accountNameLogin           密码登录（混合加密，见下）
+//	POST /teleai-api/upms/public/operUser/getLoginUser           取登录用户信息（会话 cookie）
 //
 // OAuth 换票（agent.teleai.com.cn）：
-//   GET  /aicloud-api/upms/public/auth/authorize?client_id=..&redirect_uri=..  → 302 master-auth（带 loginFlowId/state）
-//   登录成功后服务端回跳 redirect_uri?code=..
-//   GET  /console/api/upms/public/user/queryUserInfoByCode?accountId=&code=..  → 用户信息（含 accountId）
-//   GET  /console/api/account/sync                               → {access_token, refresh_token}（console JWT 对）
-//   POST /console/api/refresh-token  {"refresh_token": "..."}    → 新 {access_token, refresh_token}
-//   鉴权头：Authorization: Bearer <access_token>；operToken: <sso_token>
 //
-// 扫码登录：平台 Web 端无二维码接口；"天翼一键登录"为 getOpenLoginUrl 返回的 iframe 页。
-// 本程序以本地浏览器授权流程实现等价体验：打开授权页 → 用户扫码/密码/一键登录 → 本地回调收 code → 换 token。
-
-package main
+//	GET  /aicloud-api/upms/public/auth/authorize?client_id=..&redirect_uri=..  → 302 master-auth（带 loginFlowId/state）
+//	GET  /console/api/upms/public/user/queryUserInfoByCode?accountId=&code=..  → 用户信息（含 accountId）
+//	GET  /console/api/account/sync                               → {access_token, refresh_token}（console JWT 对）
+//	POST /console/api/refresh-token  {"refresh_token": "..."}    → 新 {access_token, refresh_token}
+//
+// 超级协作（superCowork）令牌：
+//
+//	authorize(client_id=Z2ve..., redirect_uri=.../cowork/auth?source=4&state=...)
+//	→ 统一认证登录 → cowork/auth?code=... → 平台 302 到 state → 本地收到 code
+//	→ GET /superCowork/sapi/api/v1/auth/session?code=... 换取 operationToken（JWE）。
+package login
 
 import (
 	"bytes"
@@ -48,6 +43,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ycyin/teleai-keepalive-go/internal/config"
+	"github.com/ycyin/teleai-keepalive-go/internal/util"
 )
 
 const (
@@ -175,7 +173,7 @@ func (c *ssoClient) do(method, path string, body interface{}, headers map[string
 	if err != nil {
 		return 0, nil, err
 	}
-	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("User-Agent", util.UserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -192,36 +190,8 @@ func (c *ssoClient) do(method, path string, body interface{}, headers map[string
 	return resp.StatusCode, b, err
 }
 
-// flexStr 兼容平台响应中数字/字符串两种形态的字段（如 code 可能返回 200 或 "200"）。
-type flexStr string
-
-func (f *flexStr) UnmarshalJSON(b []byte) error {
-	b = bytes.TrimSpace(b)
-	if len(b) == 0 || string(b) == "null" {
-		*f = ""
-		return nil
-	}
-	if b[0] == '"' {
-		var s string
-		if err := json.Unmarshal(b, &s); err != nil {
-			return err
-		}
-		*f = flexStr(s)
-		return nil
-	}
-	var n json.Number
-	if err := json.Unmarshal(b, &n); err == nil {
-		*f = flexStr(n.String())
-		return nil
-	}
-	*f = flexStr(string(b))
-	return nil
-}
-
-func (f flexStr) String() string { return string(f) }
-
 type ssoResp struct {
-	Code    flexStr         `json:"code"`
+	Code    util.FlexStr    `json:"code"`
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data"`
 }
@@ -229,7 +199,7 @@ type ssoResp struct {
 func parseSSO(b []byte) (*ssoResp, error) {
 	var r ssoResp
 	if err := json.Unmarshal(b, &r); err != nil {
-		return nil, fmt.Errorf("响应不是 JSON: %s", snippet(b))
+		return nil, fmt.Errorf("响应不是 JSON: %s", util.Snippet(b))
 	}
 	return &r, nil
 }
@@ -451,7 +421,7 @@ func (c *agentClient) do(method, path string, body interface{}, headers map[stri
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("User-Agent", util.UserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -466,17 +436,8 @@ func (c *agentClient) do(method, path string, body interface{}, headers map[stri
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	debugLog("HTTP %s %s -> %d\n  Req-Headers: %v\n  Set-Cookie: %v\n  Body: %s",
-		method, path, resp.StatusCode, req.Header, resp.Header.Values("Set-Cookie"), snippetLong(b))
+		method, path, resp.StatusCode, req.Header, resp.Header.Values("Set-Cookie"), util.SnippetLong(b))
 	return resp.StatusCode, b, resp.Header, err
-}
-
-// snippetLong 调试用：返回较长片段。
-func snippetLong(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	if len(s) > 4000 {
-		s = s[:4000] + "…"
-	}
-	return s
 }
 
 // authorizeURL 发起 OAuth 授权，返回统一认证登录页地址（含 loginFlowId/state）。
@@ -504,14 +465,6 @@ func authorizeURLFrom(base string) (string, error) {
 }
 
 // ---------- 超级协作（superCowork）登录 ----------
-//
-// 签到/保活接口 /superCowork/sapi 使用的是独立 OAuth 客户端（client_id=Z2ve...），
-// 与星辰智能体平台的控制台令牌（Console API Passport）不是同一套。
-// 未登录时 sapi 返回 {"code":"4001","message":"当前令牌是否存在","data":"<授权地址>"}。
-//
-// 流程：authorize(client_id=Z2ve..., redirect_uri=.../cowork/auth?source=4&state=<本地回调>)
-//   → 统一认证登录 → cowork/auth?code=... → 平台 302 到 state → 本地收到 code
-//   → GET /superCowork/sapi/api/v1/auth/session?code=... 换取 operationToken（JWE）。
 
 const coworkClient = "Z2veLLEHhZfq3hb5hWIwqJuPajIuasYi"
 
@@ -532,26 +485,26 @@ func coworkAuthorizeURL(localState string) (string, error) {
 			return loc, nil
 		}
 	}
-	return "", fmt.Errorf("超级协作授权入口未返回跳转: HTTP %d %s", st, snippet(b))
+	return "", fmt.Errorf("超级协作授权入口未返回跳转: HTTP %d %s", st, util.Snippet(b))
 }
 
 // coworkSession 用授权 code 换 operationToken。
 func (c *agentClient) coworkSession(code string) (map[string]interface{}, error) {
 	st, b, _, err := c.do("GET", "/superCowork/sapi/api/v1/auth/session?code="+url.QueryEscape(code), nil, nil)
 	if err != nil || st != 200 {
-		return nil, fmt.Errorf("auth/session 失败: HTTP %d %v %s", st, err, snippet(b))
+		return nil, fmt.Errorf("auth/session 失败: HTTP %d %v %s", st, err, util.Snippet(b))
 	}
 	var r struct {
-		Code    flexStr                `json:"code"`
+		Code    util.FlexStr           `json:"code"`
 		Message string                 `json:"message"`
 		Msg     string                 `json:"msg"`
 		Data    map[string]interface{} `json:"data"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
-		return nil, fmt.Errorf("auth/session 响应不是 JSON: %s", snippet(b))
+		return nil, fmt.Errorf("auth/session 响应不是 JSON: %s", util.Snippet(b))
 	}
 	if r.Data == nil {
-		return nil, fmt.Errorf("auth/session 未返回数据: code=%s %s %s", r.Code, r.Message, snippet(b))
+		return nil, fmt.Errorf("auth/session 未返回数据: code=%s %s %s", r.Code, r.Message, util.Snippet(b))
 	}
 	return r.Data, nil
 }
@@ -566,34 +519,15 @@ func pickCoworkToken(data map[string]interface{}) string {
 	return ""
 }
 
-// sapiTokenWorks 用只读接口探测令牌是否可用（鉴权头 x-token）。
-func sapiTokenWorks(cfg *Config, token string) bool {
-	u := cfg.BaseURL + "/superCowork/sapi/user/portal/companyStore/v3/checkDayTask?theme=light"
-	req, err := http.NewRequest("GET", u, nil)
-	if err != nil {
-		return false
-	}
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("x-token", token)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode == 200
-}
-
 // queryUserInfoByCode 用回跳 code 换用户信息（含 accountId）。
 func (c *agentClient) queryUserInfoByCode(accountID, code string) (map[string]interface{}, error) {
 	q := url.Values{"accountId": {accountID}, "code": {code}}
 	st, b, _, err := c.do("GET", "/console/api/upms/public/user/queryUserInfoByCode?"+q.Encode(), nil, nil)
 	if err != nil || st != 200 {
-		return nil, fmt.Errorf("code 换用户信息失败: HTTP %d %v %s", st, err, snippet(b))
+		return nil, fmt.Errorf("code 换用户信息失败: HTTP %d %v %s", st, err, util.Snippet(b))
 	}
 	var r struct {
-		Code flexStr                `json:"code"`
+		Code util.FlexStr           `json:"code"`
 		Msg  string                 `json:"msg"`
 		Data map[string]interface{} `json:"data"`
 	}
@@ -601,7 +535,7 @@ func (c *agentClient) queryUserInfoByCode(accountID, code string) (map[string]in
 		return nil, err
 	}
 	if r.Data == nil {
-		return nil, fmt.Errorf("code 换用户信息未返回数据: code=%s msg=%s %s", r.Code, r.Msg, snippet(b))
+		return nil, fmt.Errorf("code 换用户信息未返回数据: code=%s msg=%s %s", r.Code, r.Msg, util.Snippet(b))
 	}
 	return r.Data, nil
 }
@@ -619,10 +553,10 @@ func (c *agentClient) accountSync(ssoToken string) (*tokenPair, error) {
 	}
 	st, b, _, err := c.do("GET", "/console/api/account/sync", nil, hdr)
 	if err != nil || st != 200 {
-		return nil, fmt.Errorf("account/sync 失败: HTTP %d %v %s", st, err, snippet(b))
+		return nil, fmt.Errorf("account/sync 失败: HTTP %d %v %s", st, err, util.Snippet(b))
 	}
 	var r struct {
-		Code flexStr         `json:"code"`
+		Code util.FlexStr    `json:"code"`
 		Data json.RawMessage `json:"data"`
 		Msg  string          `json:"msg"`
 	}
@@ -631,7 +565,7 @@ func (c *agentClient) accountSync(ssoToken string) (*tokenPair, error) {
 	}
 	tp := extractTokenPair(r.Data, b)
 	if tp == nil {
-		return nil, fmt.Errorf("account/sync 未返回令牌: code=%s msg=%s %s", r.Code, r.Msg, snippet(b))
+		return nil, fmt.Errorf("account/sync 未返回令牌: code=%s msg=%s %s", r.Code, r.Msg, util.Snippet(b))
 	}
 	return tp, nil
 }
@@ -683,10 +617,10 @@ func findTokens(m map[string]interface{}) *tokenPair {
 func (c *agentClient) refreshToken(refresh string) (*tokenPair, error) {
 	st, b, _, err := c.do("POST", "/console/api/refresh-token", map[string]string{"refresh_token": refresh}, nil)
 	if err != nil || st != 200 {
-		return nil, fmt.Errorf("续期失败: HTTP %d %v %s", st, err, snippet(b))
+		return nil, fmt.Errorf("续期失败: HTTP %d %v %s", st, err, util.Snippet(b))
 	}
 	var r struct {
-		Code flexStr         `json:"code"`
+		Code util.FlexStr    `json:"code"`
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
@@ -694,7 +628,7 @@ func (c *agentClient) refreshToken(refresh string) (*tokenPair, error) {
 	}
 	tp := extractTokenPair(r.Data, b)
 	if tp == nil {
-		return nil, fmt.Errorf("续期未返回令牌: code=%s %s", r.Code, snippet(b))
+		return nil, fmt.Errorf("续期未返回令牌: code=%s %s", r.Code, util.Snippet(b))
 	}
 	return tp, nil
 }
@@ -709,7 +643,6 @@ func randomUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// jwtExp 解析 JWT 的 exp（秒）；失败返回 0。
 // ---------- 登录调试 ----------
 
 // debugEnabled 设置环境变量 TELEAGENT_DEBUG=1 时开启登录链路调试日志。
@@ -729,7 +662,7 @@ func debugLog(format string, args ...interface{}) {
 }
 
 // dumpJar 打印 agent 客户端 cookie 罐里与登录相关的 cookie。
-func dumpJar(c *agentClient, cfg *Config, label string) {
+func dumpJar(c *agentClient, cfg *config.Config, label string) {
 	if !debugEnabled() || c.hc.Jar == nil {
 		return
 	}
@@ -757,25 +690,4 @@ func findTokensDeep(b []byte) *tokenPair {
 		return nil
 	}
 	return findTokens(m)
-}
-
-func jwtExp(token string) int64 {
-	if i := strings.LastIndex(token, ":"); i >= 0 {
-		token = token[i+1:]
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return 0
-	}
-	b, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return 0
-	}
-	var c struct {
-		Exp int64 `json:"exp"`
-	}
-	if json.Unmarshal(b, &c) != nil {
-		return 0
-	}
-	return c.Exp
 }

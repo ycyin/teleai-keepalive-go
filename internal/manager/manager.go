@@ -1,4 +1,4 @@
-// 管理端（TeleAgent Manager）活跃保活。
+// Package manager 负责管理端（TeleAgent Manager）活跃保活。
 //
 // 背景：平台对云电脑有“长时间未活跃自动关机”策略，约 60 分钟触发一次。
 // 关机由平台通过 clipa（QEMU Guest Agent）下发，事件日志中表现为
@@ -12,7 +12,7 @@
 //   - POST /teleagent-manager/v1/instance/start      实例已关机时自动开机
 //
 // 凭证使用账号的 sso_token（超级协作 operationToken），与控制台令牌不同。
-package main
+package manager
 
 import (
 	"errors"
@@ -20,16 +20,20 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ycyin/teleai-keepalive-go/internal/agent"
+	"github.com/ycyin/teleai-keepalive-go/internal/config"
+	"github.com/ycyin/teleai-keepalive-go/internal/util"
 )
 
 const (
-	managerStartCooldown   = 5 * time.Minute  // 两次开机请求的最小间隔
-	managerAuthLogEvery    = 30 * time.Minute // 凭证失效提示的去重间隔
-	managerRunningLogEvery = 30 * time.Minute // “运行中”日志的输出间隔
-	managerErrLogEvery     = 10 * time.Minute // 相同错误的去重间隔
+	startCooldown   = 5 * time.Minute  // 两次开机请求的最小间隔
+	authLogEvery    = 30 * time.Minute // 凭证失效提示的去重间隔
+	runningLogEvery = 30 * time.Minute // “运行中”日志的输出间隔
+	errLogEvery     = 10 * time.Minute // 相同错误的去重间隔
 )
 
-type managerState struct {
+type state struct {
 	lastStatus   int
 	lastStatusAt time.Time
 	lastStart    time.Time
@@ -40,43 +44,45 @@ type managerState struct {
 	runningSince time.Time
 }
 
-type managerWorker struct {
+// Worker 是管理端活跃保活协程的句柄。
+type Worker struct {
 	configPath string
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
 	mu     sync.Mutex
-	states map[string]*managerState
+	states map[string]*state
 }
 
-// startManagerKeepalive 启动管理端活跃保活协程。
-func startManagerKeepalive(configPath string) *managerWorker {
-	w := &managerWorker{
+// Start 启动管理端活跃保活协程。
+func Start(configPath string) *Worker {
+	w := &Worker{
 		configPath: configPath,
 		stopCh:     make(chan struct{}),
-		states:     map[string]*managerState{},
+		states:     map[string]*state{},
 	}
 	go w.run()
 	return w
 }
 
-func (w *managerWorker) Stop() {
+// Stop 停止保活协程。
+func (w *Worker) Stop() {
 	w.stopOnce.Do(func() { close(w.stopCh) })
 }
 
-func (w *managerWorker) state(alias string) *managerState {
+func (w *Worker) state(alias string) *state {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	st := w.states[alias]
 	if st == nil {
-		st = &managerState{}
+		st = &state{}
 		w.states[alias] = st
 	}
 	return st
 }
 
-func managerInterval(cfg *Config) time.Duration {
+func managerInterval(cfg *config.Config) time.Duration {
 	sec := cfg.ManagerIntervalSec
 	if sec < 30 {
 		sec = 60
@@ -88,7 +94,7 @@ func managerInterval(cfg *Config) time.Duration {
 }
 
 // run 每轮重新读取配置，令牌续期或账号启用/停用后无需重启程序。
-func (w *managerWorker) run() {
+func (w *Worker) run() {
 	// 稍等片刻，给启动时的令牌续期和 CLINK 会话让路。
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
@@ -100,7 +106,7 @@ func (w *managerWorker) run() {
 		case <-timer.C:
 		}
 
-		cfg, err := loadConfig(w.configPath)
+		cfg, err := config.Load(w.configPath)
 		if err != nil {
 			log.Printf("管理端保活：读取配置失败（%v），30 秒后重试", err)
 			timer.Reset(30 * time.Second)
@@ -115,7 +121,7 @@ func (w *managerWorker) run() {
 	}
 }
 
-func (w *managerWorker) tick(cfg *Config) {
+func (w *Worker) tick(cfg *config.Config) {
 	base := cfg.BaseURL
 	if base == "" {
 		base = "https://agent.teleai.com.cn"
@@ -134,47 +140,47 @@ func (w *managerWorker) tick(cfg *Config) {
 }
 
 // managerToken 管理端接口使用超级协作令牌（sso_token），旧配置回退 token。
-func managerToken(acc Account) string {
+func managerToken(acc config.Account) string {
 	if s := strings.TrimSpace(acc.SSOToken); s != "" {
 		return s
 	}
 	return strings.TrimSpace(acc.Token)
 }
 
-func (w *managerWorker) keepAlive(base, token, alias string, interval time.Duration) {
+func (w *Worker) keepAlive(base, token, alias string, interval time.Duration) {
 	tag := "[" + alias + "]"
 	st := w.state(alias)
 	logf := func(format string, args ...interface{}) {
 		log.Printf(tag+" "+format, args...)
 	}
 
-	inst, err := listInstance(base, token)
+	inst, err := agent.ListInstance(base, token)
 	if err != nil {
 		w.logError(st, tag, "查询实例状态失败", err)
-		if errors.Is(err, errAuthExpired) && time.Since(st.lastAuthLog) >= managerAuthLogEvery {
+		if errors.Is(err, agent.ErrAuthExpired) && time.Since(st.lastAuthLog) >= authLogEvery {
 			logf("管理端凭证已失效，请运行 TeleAgentGo.exe -login cowork 重新登录")
 			st.lastAuthLog = time.Now()
 		}
 		return
 	}
 
-	id := jsonString(inst["id"])
+	id := util.JSONString(inst["id"])
 	if id == "" {
-		id = jsonString(inst["instanceId"])
+		id = util.JSONString(inst["instanceId"])
 	}
 	if id == "" {
 		w.logError(st, tag, "实例列表", errors.New("没有 id 字段"))
 		return
 	}
 
-	status := int(jsonFloat(inst["status"]))
+	status := int(util.JSONFloat(inst["status"]))
 	if status != st.lastStatus || st.lastStatusAt.IsZero() {
 		if st.lastStatusAt.IsZero() {
-			logf("管理端保活启动：实例 %s 状态 %d（%s）%s", id, status, instanceStatusName(status), statusReasonSuffix(inst))
+			logf("管理端保活启动：实例 %s 状态 %d（%s）%s", id, status, agent.InstanceStatusName(status), agent.StatusReasonSuffix(inst))
 		} else {
 			logf("实例状态 %d（%s）→ %d（%s）%s",
-				st.lastStatus, instanceStatusName(st.lastStatus),
-				status, instanceStatusName(status), statusReasonSuffix(inst))
+				st.lastStatus, agent.InstanceStatusName(st.lastStatus),
+				status, agent.InstanceStatusName(status), agent.StatusReasonSuffix(inst))
 		}
 		st.lastStatus = status
 		st.lastStatusAt = time.Now()
@@ -185,33 +191,33 @@ func (w *managerWorker) keepAlive(base, token, alias string, interval time.Durat
 		if st.runningSince.IsZero() {
 			st.runningSince = time.Now()
 		}
-		if err := instanceAction(base, token, "heartbeat", id); err != nil {
+		if err := agent.InstanceAction(base, token, "heartbeat", id); err != nil {
 			w.logError(st, tag, "发送活跃心跳失败", err)
 			return
 		}
-		if err := instanceAction(base, token, "refresh", id); err != nil {
+		if err := agent.InstanceAction(base, token, "refresh", id); err != nil {
 			w.logError(st, tag, "刷新实例活跃状态失败", err)
 			return
 		}
 		st.lastErr = ""
 		if st.lastRunLog.IsZero() {
-			logf("管理端活跃心跳已就绪（heartbeat + refresh，每 %s一次）", humanDur(interval))
+			logf("管理端活跃心跳已就绪（heartbeat + refresh，每 %s一次）", util.HumanDur(interval))
 			st.lastRunLog = time.Now()
-		} else if time.Since(st.lastRunLog) >= managerRunningLogEvery {
-			logf("管理端心跳正常，实例已连续运行 %s", humanDur(time.Since(st.runningSince)))
+		} else if time.Since(st.lastRunLog) >= runningLogEvery {
+			logf("管理端心跳正常，实例已连续运行 %s", util.HumanDur(time.Since(st.runningSince)))
 			st.lastRunLog = time.Now()
 		}
 
-	case instanceNeedsStart(status):
+	case agent.InstanceNeedsStart(status):
 		st.runningSince = time.Time{}
-		if !st.lastStart.IsZero() && time.Since(st.lastStart) < managerStartCooldown {
+		if !st.lastStart.IsZero() && time.Since(st.lastStart) < startCooldown {
 			return
 		}
 		st.lastStart = time.Now()
-		if err := instanceAction(base, token, "start", id); err != nil {
+		if err := agent.InstanceAction(base, token, "start", id); err != nil {
 			w.logError(st, tag, "发起开机失败", err)
 		} else {
-			logf("实例未运行（status=%d %s），已请求开机", status, instanceStatusName(status))
+			logf("实例未运行（status=%d %s），已请求开机", status, agent.InstanceStatusName(status))
 		}
 
 	default:
@@ -221,9 +227,9 @@ func (w *managerWorker) keepAlive(base, token, alias string, interval time.Durat
 }
 
 // logError 对相同错误做节流，避免断网时每分钟刷屏。
-func (w *managerWorker) logError(st *managerState, tag, what string, err error) {
+func (w *Worker) logError(st *state, tag, what string, err error) {
 	msg := what + "：" + err.Error()
-	if st.lastErr == msg && time.Since(st.lastErrLog) < managerErrLogEvery {
+	if st.lastErr == msg && time.Since(st.lastErrLog) < errLogEvery {
 		return
 	}
 	log.Printf("%s %s", tag, msg)

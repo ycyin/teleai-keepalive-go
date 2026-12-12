@@ -1,4 +1,5 @@
-// CLINK 协议（天翼云电脑桌面会话）纯标准库 Go 实现。
+// Package clink 是 CLINK 协议（天翼云电脑桌面会话）的纯标准库 Go 实现，
+// 并包含协议级保活 worker 与会话自愈状态机。
 //
 // 参考 taol154/teleai-keepalive 的 clink-core.mjs：
 //   - WSS 连接 wss://<clinkLvsOutHost>/clinkProxy/<desktopId>/<MAIN|DISPLAY|INPUTS>
@@ -6,7 +7,7 @@
 //   - REDQ 帧头 + link 消息（含 162 字节 RSA 公钥）
 //   - SPICE 票据：SHA1-OAEP 填充 + 裸 RSA（口令为空）
 //   - READY 后按 type(u16)+size(u32)+data 收发，MAIN 每 5s、其余每 30s 心跳
-package main
+package clink
 
 import (
 	"bufio"
@@ -27,6 +28,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ycyin/teleai-keepalive-go/internal/util"
 )
 
 const (
@@ -359,7 +362,7 @@ func (c *clinkChannel) connect() {
 		if op == 0x1 {
 			// CLINK 二进制流里偶尔会夹带文本通知（例如通道空闲回收提示），
 			// 不能交给二进制状态机解析，否则会错位。
-			text := truncate(string(data), 160)
+			text := util.Truncate(string(data), 160)
 			c.logf("服务端文本：%s", text)
 			if c.onText != nil {
 				c.onText(c, text)
@@ -554,7 +557,7 @@ func (c *clinkChannel) handle(typ uint16, data []byte) {
 		if len(data) > 4 {
 			msg = string(data[4:])
 		}
-		c.logf("NOTIFY: %s", truncate(msg, 120))
+		c.logf("NOTIFY: %s", util.Truncate(msg, 120))
 		if c.onNotify != nil {
 			c.onNotify(c, msg)
 		}
@@ -637,7 +640,7 @@ func (c *clinkChannel) startWatchdog() {
 					continue
 				}
 				if time.Since(time.Unix(0, last)) > timeout {
-					c.fail("%s 超过 %s 未收到数据", c.name, humanDur(timeout))
+					c.fail("%s 超过 %s 未收到数据", c.name, util.HumanDur(timeout))
 					return
 				}
 			}

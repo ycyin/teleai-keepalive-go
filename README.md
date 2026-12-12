@@ -2,6 +2,24 @@
 
 无任何授权/卡密校验，纯 Go 标准库，无第三方依赖。接口依据对 TeleAgent 客户端的静态分析实现；CLINK 协议逻辑参考 [taol154/teleai-keepalive](https://github.com/taol154/teleai-keepalive)（Node.js 版），并做了 Go 重写与增强。
 
+## 代码结构
+
+```text
+main.go                 CLI 入口：flag、日志文件与时间戳、模式分发
+internal/config         配置结构、默认值、加载/保存与归一化
+internal/util           JSON、字符串、时长、随机标识与 JWT 工具
+internal/httpx          全局共享 HTTP 客户端（30 秒超时）
+internal/agent          每日积分接口、实例列表/操作、状态巡检
+internal/desktop        天翼云电脑 Web 协议（RSA/AES 协商、连接信息）
+internal/clink          CLINK 协议实现与协议级保活 worker
+internal/login          登录、令牌续期、浏览器 CDP 自动登录
+internal/manager        管理端活跃保活（heartbeat + refresh + 自动开机）
+internal/hostguard      本机守护（clipa、电源按钮、关机事件，按平台构建）
+internal/app            常驻主循环（签到调度、配置热同步、退出处理）
+```
+
+所有包只依赖标准库；`go vet ./...` 与 `go test ./...` 覆盖配置归一化、签到/巡检、加密与 CLINK 协议编码、登录换票、保活状态机等关键路径。
+
 ## 仓库与上游同步
 
 - `main`：与上游 [taol154/teleai-keepalive](https://github.com/taol154/teleai-keepalive) 保持一致，仅用于跟进上游；GitHub 上可直接点 **Sync fork**。

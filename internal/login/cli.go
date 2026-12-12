@@ -1,10 +1,9 @@
 // 登录命令行：-login browser（浏览器授权，支持扫码/一键登录/密码）、-login password、-import-token
-package main
+package login
 
 import (
 	"bufio"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -15,11 +14,15 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/ycyin/teleai-keepalive-go/internal/agent"
+	"github.com/ycyin/teleai-keepalive-go/internal/config"
+	"github.com/ycyin/teleai-keepalive-go/internal/util"
 )
 
 // saveAccountTokens 把登录得到的令牌写回 config.json 对应账号（按别名，不存在则新增）。
 func saveAccountTokens(configPath, alias string, tp *tokenPair, ssoToken string) error {
-	cfg, err := loadConfig(configPath)
+	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
 	}
@@ -35,13 +38,12 @@ func saveAccountTokens(configPath, alias string, tp *tokenPair, ssoToken string)
 		}
 	}
 	if !found {
-		cfg.Accounts = append(cfg.Accounts, Account{
+		cfg.Accounts = append(cfg.Accounts, config.Account{
 			Alias: alias, Enabled: true, Token: tp.AccessToken,
 			RefreshToken: tp.RefreshToken, SSOToken: ssoToken,
 		})
 	}
-	buf, _ := json.MarshalIndent(cfg, "", "  ")
-	return os.WriteFile(configPath, buf, 0600)
+	return config.Save(configPath, cfg)
 }
 
 func openBrowser(u string) {
@@ -59,7 +61,7 @@ func openBrowser(u string) {
 
 // saveSSOToken 只更新账号的超级协作令牌（operationToken），不动控制台令牌。
 func saveSSOToken(configPath, alias, sso string) error {
-	cfg, err := loadConfig(configPath)
+	cfg, err := config.Load(configPath)
 	if err != nil {
 		return err
 	}
@@ -73,10 +75,9 @@ func saveSSOToken(configPath, alias, sso string) error {
 		}
 	}
 	if !found {
-		cfg.Accounts = append(cfg.Accounts, Account{Alias: alias, Enabled: true, SSOToken: sso})
+		cfg.Accounts = append(cfg.Accounts, config.Account{Alias: alias, Enabled: true, SSOToken: sso})
 	}
-	buf, _ := json.MarshalIndent(cfg, "", "  ")
-	return os.WriteFile(configPath, buf, 0600)
+	return config.Save(configPath, cfg)
 }
 
 // coworkLoginState 授权完成后浏览器停留的默认页面；此时 operationToken 已写入浏览器 Cookie。
@@ -127,11 +128,11 @@ func extractCoworkToken(line string) (token, code string) {
 	return "", ""
 }
 
-// loginCowork 超级协作（签到/保活所用）登录，按便利程度依次尝试：
+// Cowork 超级协作（签到/保活所用）登录，按便利程度依次尝试：
 //  1. 带 -user/-pass：统一认证密码登录，全程无浏览器；
 //  2. 本机有 Chrome/Edge：打开专用登录窗口（扫码/一键登录），程序自动读取令牌；
 //  3. 最后的备用方案：普通浏览器 + 手动粘贴 document.cookie。
-func loginCowork(cfg *Config, configPath, alias, loginName, password string) error {
+func Cowork(cfg *config.Config, configPath, alias, loginName, password string) error {
 	if loginName != "" && password != "" {
 		return loginCoworkPassword(cfg, configPath, alias, loginName, password)
 	}
@@ -157,7 +158,7 @@ func loginCowork(cfg *Config, configPath, alias, loginName, password string) err
 }
 
 // loginCoworkPaste 备用登录方式：普通浏览器打开授权页，登录后手动粘贴 document.cookie。
-func loginCoworkPaste(cfg *Config, configPath, alias, authURL string) error {
+func loginCoworkPaste(cfg *config.Config, configPath, alias, authURL string) error {
 	log.Printf("正在打开超级协作授权页（登录后页面会停在天翼云电脑页面）...")
 	fmt.Println(authURL)
 	openBrowser(authURL)
@@ -169,9 +170,9 @@ func loginCoworkPaste(cfg *Config, configPath, alias, authURL string) error {
 	token, code := extractCoworkToken(line)
 	debugLog("cowork pasted input len=%d tokenLen=%d code=%q", len(line), len(token), code)
 
-	agent := newAgentClient(cfg.BaseURL)
+	agentClient := newAgentClient(cfg.BaseURL)
 	if token == "" && code != "" {
-		data, err := agent.coworkSession(code)
+		data, err := agentClient.coworkSession(code)
 		if err != nil {
 			return fmt.Errorf("code 换令牌失败: %w", err)
 		}
@@ -181,7 +182,7 @@ func loginCoworkPaste(cfg *Config, configPath, alias, authURL string) error {
 	if token == "" {
 		return fmt.Errorf("没有从粘贴内容里识别到 operationToken（请确认粘贴的是 document.cookie 的完整输出）")
 	}
-	if !sapiTokenWorks(cfg, token) {
+	if !agent.SapiTokenWorks(cfg, token) {
 		return fmt.Errorf("已识别令牌但签到接口仍拒绝（401），令牌可能已过期，请重新登录")
 	}
 	if err := saveSSOToken(configPath, alias, token); err != nil {
@@ -192,7 +193,7 @@ func loginCoworkPaste(cfg *Config, configPath, alias, authURL string) error {
 }
 
 // loginCoworkPassword 用统一认证账号密码直接换取超级协作令牌（无浏览器）。
-func loginCoworkPassword(cfg *Config, configPath, alias, loginName, password string) error {
+func loginCoworkPassword(cfg *config.Config, configPath, alias, loginName, password string) error {
 	sso := newSSOClient(ssoBase)
 	redirect := "https://agent.teleai.com.cn/superCowork/sapi/cowork/auth?source=4&state=" + url.QueryEscape(coworkLoginState)
 	res, err := sso.passwordLogin(loginName, password, coworkClient, redirect, "")
@@ -208,8 +209,8 @@ func loginCoworkPassword(cfg *Config, configPath, alias, loginName, password str
 	if code == "" {
 		return fmt.Errorf("密码登录成功但未取得授权 code，请改用浏览器登录方式")
 	}
-	agent := newAgentClient(cfg.BaseURL)
-	data, err := agent.coworkSession(code)
+	agentClient := newAgentClient(cfg.BaseURL)
+	data, err := agentClient.coworkSession(code)
 	if err != nil {
 		return fmt.Errorf("code 换令牌失败: %w", err)
 	}
@@ -218,7 +219,7 @@ func loginCoworkPassword(cfg *Config, configPath, alias, loginName, password str
 	if token == "" {
 		return fmt.Errorf("未从 auth/session 返回中取得 operationToken")
 	}
-	if !sapiTokenWorks(cfg, token) {
+	if !agent.SapiTokenWorks(cfg, token) {
 		return fmt.Errorf("已获取令牌但签到接口仍拒绝（401）")
 	}
 	if err := saveSSOToken(configPath, alias, token); err != nil {
@@ -228,12 +229,12 @@ func loginCoworkPassword(cfg *Config, configPath, alias, loginName, password str
 	return nil
 }
 
-// loginBrowser 浏览器授权流程：
+// Browser 浏览器授权流程：
 // 本地起回调服务 → 打开平台授权页（用户在浏览器里扫码/一键登录/密码均可）→
 // 平台回跳 agent 回调页 → 用户把地址栏完整 URL 粘贴回来 → 提取 code → 换 token。
-func loginBrowser(cfg *Config, configPath, alias, ssoBaseURL string) error {
-	agent := newAgentClient(cfg.BaseURL)
-	authURL, err := authorizeURLFrom(ssoBaseURL)
+func Browser(cfg *config.Config, configPath, alias string) error {
+	agentClient := newAgentClient(cfg.BaseURL)
+	authURL, err := authorizeURLFrom(ssoBase)
 	if err != nil {
 		return fmt.Errorf("获取授权入口失败: %w", err)
 	}
@@ -301,13 +302,13 @@ func loginBrowser(cfg *Config, configPath, alias, ssoBaseURL string) error {
 	// 调试模式：先直接访问平台 SSO 回调地址，观察它返回/下发的令牌（可能消耗 code，仅调试时做）
 	var cbTokens *tokenPair
 	if debugEnabled() && code != "" {
-		st, b, hdr, err := agent.do("GET", "/ai-agent/sso/callback?code="+url.QueryEscape(code), nil, nil)
+		st, b, hdr, err := agentClient.do("GET", "/ai-agent/sso/callback?code="+url.QueryEscape(code), nil, nil)
 		debugLog("callback direct -> HTTP %d err=%v Set-Cookie=%v", st, err, hdr.Values("Set-Cookie"))
 		if st == 200 {
 			cbTokens = findTokensDeep(b)
 			debugLog("callback tokens=%+v", cbTokens)
 		}
-		dumpJar(agent, cfg, "after-callback")
+		dumpJar(agentClient, cfg, "after-callback")
 	}
 
 	// code → 用户信息（可能直接含令牌）→ account/sync 换 JWT 对
@@ -319,7 +320,7 @@ func loginBrowser(cfg *Config, configPath, alias, ssoBaseURL string) error {
 		tp = cbTokens
 	}
 	if tp == nil && code != "" {
-		info, err := agent.queryUserInfoByCode("", code)
+		info, err := agentClient.queryUserInfoByCode("", code)
 		if err != nil {
 			log.Printf("code 换用户信息失败（%v），尝试直接 account/sync", err)
 		} else {
@@ -328,16 +329,16 @@ func loginBrowser(cfg *Config, configPath, alias, ssoBaseURL string) error {
 				tp = t
 			}
 		}
-		dumpJar(agent, cfg, "after-userinfo")
+		dumpJar(agentClient, cfg, "after-userinfo")
 	}
 	if tp == nil {
 		var err error
-		tp, err = agent.accountSync("")
+		tp, err = agentClient.accountSync("")
 		if err != nil {
 			return fmt.Errorf("换取令牌失败: %w", err)
 		}
 		debugLog("account/sync tokens=%+v", tp)
-		dumpJar(agent, cfg, "after-sync")
+		dumpJar(agentClient, cfg, "after-sync")
 	}
 	if err := saveAccountTokens(configPath, alias, tp, ""); err != nil {
 		return err
@@ -347,8 +348,8 @@ func loginBrowser(cfg *Config, configPath, alias, ssoBaseURL string) error {
 	return nil
 }
 
-// loginPassword 密码登录（统一认证接口）。滑块验证码自动取图保存，需人工输入缺口 x 坐标。
-func loginPassword(cfg *Config, configPath, alias, loginName, password string) error {
+// Password 密码登录（统一认证接口）。滑块验证码自动取图保存，需人工输入缺口 x 坐标。
+func Password(cfg *config.Config, configPath, alias, loginName, password string) error {
 	sso := newSSOClient(ssoBase)
 
 	// 滑块验证码：取图 → 保存 → 人工读 x → 校验
@@ -389,17 +390,17 @@ func loginPassword(cfg *Config, configPath, alias, loginName, password string) e
 			code = u.Query().Get("code")
 		}
 	}
-	agent := newAgentClient(cfg.BaseURL)
+	agentClient := newAgentClient(cfg.BaseURL)
 	var tp *tokenPair
 	if code != "" {
-		if info, err := agent.queryUserInfoByCode("", code); err != nil {
+		if info, err := agentClient.queryUserInfoByCode("", code); err != nil {
 			log.Printf("code 换用户信息失败: %v", err)
 		} else if t := findTokens(info); t != nil {
 			tp = t
 		}
 	}
 	if tp == nil {
-		tp, err = agent.accountSync("")
+		tp, err = agentClient.accountSync("")
 		if err != nil {
 			return fmt.Errorf("换取平台令牌失败: %w（统一认证已成功，可改用 -login browser 完成换票）", err)
 		}
@@ -411,8 +412,8 @@ func loginPassword(cfg *Config, configPath, alias, loginName, password string) e
 	return nil
 }
 
-// importToken 手动导入令牌（从浏览器开发者工具复制）。
-func importToken(configPath, alias, access, refresh string) error {
+// Import 手动导入令牌（从浏览器开发者工具复制）。
+func Import(configPath, alias, access, refresh string) error {
 	tp := &tokenPair{AccessToken: strings.TrimSpace(access), RefreshToken: strings.TrimSpace(refresh)}
 	if tp.AccessToken == "" {
 		return fmt.Errorf("access token 不能为空")
@@ -425,16 +426,16 @@ func importToken(configPath, alias, access, refresh string) error {
 }
 
 func expText(token string) string {
-	e := jwtExp(token)
+	e := util.JWTExp(token)
 	if e == 0 {
 		return "未知"
 	}
 	return time.Unix(e, 0).Format("2006-01-02 15:04")
 }
 
-// refreshAll 对所有配置了 refresh_token 的账号续期（主循环定期调用）。
-func refreshAll(cfg *Config, configPath string) {
-	agent := newAgentClient(cfg.BaseURL)
+// RefreshAll 对所有配置了 refresh_token 的账号续期（主循环定期调用）。
+func RefreshAll(cfg *config.Config, configPath string) {
+	agentClient := newAgentClient(cfg.BaseURL)
 	for i := range cfg.Accounts {
 		a := &cfg.Accounts[i]
 		if !a.Enabled {
@@ -442,7 +443,7 @@ func refreshAll(cfg *Config, configPath string) {
 		}
 		// 超级协作令牌有效期约 30 天，到期前提示重新登录
 		if a.SSOToken != "" {
-			if e := jwtExp(a.SSOToken); e > 0 && time.Until(time.Unix(e, 0)) < 72*time.Hour {
+			if e := util.JWTExp(a.SSOToken); e > 0 && time.Until(time.Unix(e, 0)) < 72*time.Hour {
 				log.Printf("[%s] 超级协作令牌将在 %s 过期，请重新运行 -login cowork 登录", a.Alias, expText(a.SSOToken))
 			}
 			continue
@@ -451,10 +452,10 @@ func refreshAll(cfg *Config, configPath string) {
 			continue
 		}
 		// 距过期不足 3 天才续期（与前端 5 分钟提前量不同，这里按天级策略减少请求）
-		if e := jwtExp(a.Token); e > 0 && time.Until(time.Unix(e, 0)) > 72*time.Hour {
+		if e := util.JWTExp(a.Token); e > 0 && time.Until(time.Unix(e, 0)) > 72*time.Hour {
 			continue
 		}
-		tp, err := agent.refreshToken(a.RefreshToken)
+		tp, err := agentClient.refreshToken(a.RefreshToken)
 		if err != nil {
 			log.Printf("[%s] 令牌续期失败: %v", a.Alias, err)
 			continue
@@ -465,8 +466,7 @@ func refreshAll(cfg *Config, configPath string) {
 		}
 		log.Printf("[%s] 令牌续期成功，新有效期约至 %s", a.Alias, expText(tp.AccessToken))
 	}
-	buf, _ := json.MarshalIndent(cfg, "", "  ")
-	if err := os.WriteFile(configPath, buf, 0600); err != nil {
+	if err := config.Save(configPath, cfg); err != nil {
 		log.Printf("续期结果写回配置失败: %v", err)
 	}
 }

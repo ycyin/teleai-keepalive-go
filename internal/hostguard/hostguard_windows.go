@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package hostguard
 
 import (
 	"encoding/json"
@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/ycyin/teleai-keepalive-go/internal/util"
 )
 
 // runQuiet 执行系统命令并隐藏控制台窗口。
@@ -21,7 +23,7 @@ func runQuiet(name string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-var hostGuardAnnounced bool
+var announced bool
 
 // applyHostGuard 保证 clipa 服务运行，并把电源按钮恢复为“关机/睡眠”。
 // 不会修改 clipa 二进制：拦截 guest-shutdown 只会让平台升级为强制断电。
@@ -49,9 +51,9 @@ func applyHostGuard() {
 		_, _ = runQuiet("powercfg", args...)
 	}
 
-	if !hostGuardAnnounced {
+	if !announced {
 		log.Printf("系统守护已启用：clipa 服务运行检查、电源按钮（关机/睡眠）")
-		hostGuardAnnounced = true
+		announced = true
 	}
 }
 
@@ -88,7 +90,7 @@ func scanShutdownEvents(logf func(string, ...interface{}), since time.Time, seen
 
 	var events []psEvent
 	if err := json.Unmarshal([]byte(out), &events); err != nil {
-		logf("事件日志解析失败：%v（%s）", err, truncate(out, 120))
+		logf("事件日志解析失败：%v（%s）", err, util.Truncate(out, 120))
 		return since
 	}
 
@@ -114,7 +116,7 @@ func scanShutdownEvents(logf func(string, ...interface{}), since time.Time, seen
 		msg := fmt.Sprintf("关机事件 %d（%s，%s）",
 			e.ID, e.ProviderName, at.Local().Format("2006-01-02 15:04:05"))
 		if detail := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(e.Message, "\r", " "), "\n", " ")); detail != "" {
-			msg += "：" + truncate(detail, 200)
+			msg += "：" + util.Truncate(detail, 200)
 		}
 		logf("%s", msg)
 	}

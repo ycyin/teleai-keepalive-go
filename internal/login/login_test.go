@@ -1,4 +1,4 @@
-package main
+package login
 
 import (
 	"crypto/aes"
@@ -14,10 +14,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ycyin/teleai-keepalive-go/internal/config"
+	"github.com/ycyin/teleai-keepalive-go/internal/util"
 )
+
+func jsonReply(w http.ResponseWriter, code int, v interface{}) {
+	b, _ := json.Marshal(v)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(b)
+}
 
 // 加密原语往返测试：GCM + AAD、RSA-OAEP(key||iv)、ECB、CBC
 func TestCryptoRoundTrip(t *testing.T) {
@@ -86,10 +97,10 @@ func TestJWTParse(t *testing.T) {
 		p, _ := json.Marshal(map[string]int64{"exp": exp})
 		return h + "." + base64.RawURLEncoding.EncodeToString(p) + ".sig"
 	}
-	if got := jwtExp(mk(1893456000)); got != 1893456000 {
-		t.Fatalf("jwtExp=%d", got)
+	if got := util.JWTExp(mk(1893456000)); got != 1893456000 {
+		t.Fatalf("JWTExp=%d", got)
 	}
-	if jwtExp("not-a-jwt") != 0 {
+	if util.JWTExp("not-a-jwt") != 0 {
 		t.Fatal("非法 JWT 应返回 0")
 	}
 }
@@ -159,7 +170,7 @@ func mockSSO(t *testing.T) (*httptest.Server, *httptest.Server) {
 		}
 	}))
 
-	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	agentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/auth/authorize"):
 			w.Header().Set("Location", "/master-auth?client_id=x&state=s")
@@ -189,13 +200,13 @@ func mockSSO(t *testing.T) (*httptest.Server, *httptest.Server) {
 			jsonReply(w, 404, map[string]interface{}{"code": "404"})
 		}
 	}))
-	return sso, agent
+	return sso, agentSrv
 }
 
 func TestPasswordLoginFlow(t *testing.T) {
-	sso, agent := mockSSO(t)
+	sso, agentSrv := mockSSO(t)
 	defer sso.Close()
-	defer agent.Close()
+	defer agentSrv.Close()
 
 	c := newSSOClient(sso.URL)
 	ch, err := c.captchaGet()
@@ -217,7 +228,7 @@ func TestPasswordLoginFlow(t *testing.T) {
 		t.Fatalf("会话 aesKey 解密不符: %s", res.AesKeyHex)
 	}
 
-	ac := newAgentClient(agent.URL)
+	ac := newAgentClient(agentSrv.URL)
 	if _, err := ac.queryUserInfoByCode("", "mock-code-123"); err != nil {
 		t.Fatal(err)
 	}
@@ -232,22 +243,22 @@ func TestPasswordLoginFlow(t *testing.T) {
 }
 
 func TestAuthorizeURL(t *testing.T) {
-	sso, agent := mockSSO(t)
+	sso, agentSrv := mockSSO(t)
 	defer sso.Close()
-	defer agent.Close()
-	u, err := authorizeURLFrom(agent.URL)
+	defer agentSrv.Close()
+	u, err := authorizeURLFrom(agentSrv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(u, agent.URL+"/master-auth?") {
+	if !strings.HasPrefix(u, agentSrv.URL+"/master-auth?") {
 		t.Fatalf("相对跳转未正确拼接: %s", u)
 	}
 }
 
 func TestPasswordLoginWrongPassword(t *testing.T) {
-	sso, agent := mockSSO(t)
+	sso, agentSrv := mockSSO(t)
 	defer sso.Close()
-	defer agent.Close()
+	defer agentSrv.Close()
 	c := newSSOClient(sso.URL)
 	if _, err := c.passwordLogin("u", "wrong", "c", ssoRedirect, ""); err == nil {
 		t.Fatal("错误密码应失败")
@@ -255,24 +266,24 @@ func TestPasswordLoginWrongPassword(t *testing.T) {
 }
 
 func TestRefreshAllUpdatesConfig(t *testing.T) {
-	sso, agent := mockSSO(t)
+	sso, agentSrv := mockSSO(t)
 	defer sso.Close()
-	defer agent.Close()
+	defer agentSrv.Close()
 
 	dir := t.TempDir()
-	path := dir + "\\config.json"
+	path := filepath.Join(dir, "config.json")
 	// 构造一个即将过期的 JWT
 	h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
 	p, _ := json.Marshal(map[string]int64{"exp": time.Now().Add(1 * time.Hour).Unix()})
 	expiring := h + "." + base64.RawURLEncoding.EncodeToString(p) + ".sig"
-	cfg := defaultConfig()
-	cfg.BaseURL = agent.URL
-	cfg.Accounts = []Account{{Alias: "a", Enabled: true, Token: expiring, RefreshToken: "refresh-abc"}}
+	cfg := config.Default()
+	cfg.BaseURL = agentSrv.URL
+	cfg.Accounts = []config.Account{{Alias: "a", Enabled: true, Token: expiring, RefreshToken: "refresh-abc"}}
 	buf, _ := json.MarshalIndent(cfg, "", "  ")
 	if err := os.WriteFile(path, buf, 0600); err != nil {
 		t.Fatal(err)
 	}
-	refreshAll(cfg, path)
+	RefreshAll(cfg, path)
 	if cfg.Accounts[0].Token != "access-new" || cfg.Accounts[0].RefreshToken != "refresh-new" {
 		t.Fatalf("续期未更新: %+v", cfg.Accounts[0])
 	}
@@ -321,5 +332,26 @@ func TestNumericCodeAndNestedTokens(t *testing.T) {
 		t.Fatal("非法公钥应失败")
 	} else if strings.Contains(err.Error(), "cannot unmarshal") {
 		t.Fatalf("数字 code 仍导致解析错误: %v", err)
+	}
+}
+
+func TestExtractCoworkToken(t *testing.T) {
+	cases := []struct {
+		in    string
+		token string
+		code  string
+	}{
+		{"operationToken=abc.def.ghi", "abc.def.ghi", ""},
+		{"a=1; operationToken=abc%2Edef.ghi; b=2", "abc.def.ghi", ""},
+		{"https://agent.teleai.com.cn/x?code=xyz", "", "xyz"},
+		{"https://agent.teleai.com.cn/superCowork/cowork/auth?code=xyz&source=4", "", "xyz"},
+		{"https://agent.teleai.com.cn/x?operationToken=tok", "tok", ""},
+		{"hello", "", ""},
+	}
+	for _, c := range cases {
+		tok, code := extractCoworkToken(c.in)
+		if tok != c.token || code != c.code {
+			t.Errorf("extractCoworkToken(%q)=(%q,%q), want (%q,%q)", c.in, tok, code, c.token, c.code)
+		}
 	}
 }
