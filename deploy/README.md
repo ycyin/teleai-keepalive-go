@@ -1,15 +1,15 @@
-# 部署与关机问题处置（2026-12-11）
+# 部署与平台空闲关机处置
 
-## 结论
+## 原理
 
-云电脑反复关机**不是本机故障，也不是保活程序的问题**：
+云电脑长时间未活跃时，平台会发起计划内关机：
 
-- System 事件 1074：`clipa.win.exe` 以 `NT AUTHORITY\SYSTEM` 身份发起“计划内关机”；
+- System 事件 1074 显示 `clipa.win.exe` 以 `NT AUTHORITY\SYSTEM` 身份发起关机；
 - `clipa` 是云电脑平台的 QEMU Guest Agent（`C:\Program Files (x86)\ctyun\clipa\clipa.win.exe`）；
-- 每次开机后约 **60 分钟**触发一次，对应平台“长时间未活跃自动关机”策略；
-- 拦截 `guest-shutdown` 会让平台升级为**强制断电**（Kernel-Power 41），因此**不要修改 clipa 二进制**。
+- 通常在约 **60 分钟**未活跃后触发，对应平台“长时间未活跃自动关机”策略；
+- **不要修改 `clipa` 二进制**：拦截 `guest-shutdown` 会让平台升级为强制断电（Kernel-Power 41），风险更高。
 
-## 程序内置的处置（v1.1.0 起）
+## 程序内置处置
 
 `TeleAgentGo.exe` 启动后自动执行，不再依赖看门狗脚本：
 
@@ -34,7 +34,7 @@
 
 ## 看门狗（只负责进程存活）
 
-`watchdog.ps1` 现在只做一件事：发现 `TeleAgentGo` 进程不存在时拉起它。
+`watchdog.ps1` 只负责一件事：发现 `TeleAgentGo` 进程不存在时拉起它。
 计划任务保持每分钟运行一次即可：
 
 - `TeleAgentGo Watchdog`（每分钟）
